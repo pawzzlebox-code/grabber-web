@@ -163,6 +163,11 @@ export function getPhotoJob(id: string): PhotoJob | undefined {
   return photoJobs.get(id)
 }
 
+/** Photo jobs held in memory, collected or not; a restart would lose them. */
+export function photoJobCount(): number {
+  return photoJobs.size
+}
+
 export function deletePhotoJob(id: string) {
   const job = photoJobs.get(id)
   if (!job) return
