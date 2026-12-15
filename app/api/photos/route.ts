@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { startPhotoJob } from '@/lib/photos'
+import { startPhotoJob, PhotoQueueFullError } from '@/lib/photos'
 import { v4 as uuid } from 'uuid'
 import {
   corsHeadersFor,
@@ -35,6 +35,9 @@ export async function POST(req: NextRequest) {
     startPhotoJob(id, checkedUrl.url)
     return NextResponse.json({ id }, { headers })
   } catch (err: any) {
+    if (err instanceof PhotoQueueFullError) {
+      return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
+    }
     return NextResponse.json({ error: sanitizePublicError(err) }, { status: 500, headers })
   }
 }

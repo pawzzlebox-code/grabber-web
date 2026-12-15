@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getDownload, forgetJob } from '@/lib/downloads'
+import { getDownload, markDownloadDelivered } from '@/lib/downloads'
 import { corsHeadersFor, isAllowedOrigin } from '@/lib/security'
+import { parseByteRange } from '@/lib/cache'
 import fs from 'fs'
 import path from 'path'
 
@@ -44,6 +45,20 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
   }
 
   const stat = fs.statSync(job.filePath)
+  const total = stat.size
+  const parsedRange = parseByteRange(req.headers.get('range'), total)
+  if (parsedRange.kind === 'invalid') {
+    return new Response('Range not satisfiable', {
+      status: 416,
+      headers: { 'Content-Range': `bytes */${total}`, 'Cache-Control': 'no-store', ...cors },
+    })
+  }
+
+  const start = parsedRange.kind === 'range' ? parsedRange.start : 0
+  const end = parsedRange.kind === 'range' ? parsedRange.end : Math.max(0, total - 1)
+  const isPartial = parsedRange.kind === 'range'
+  const contentLength = total === 0 ? 0 : (end - start + 1)
+
   const fileName = job.fileName || 'download.mp4'
   const asciiName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_')
   const inline = req.nextUrl.searchParams.get('inline') === '1'
@@ -54,13 +69,17 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
 
   const filePath = job.filePath
   const jobId = params.id
-  const stream = fs.createReadStream(filePath)
+  const reachedTail = total === 0 || end === total - 1
+  const stream = fs.createReadStream(filePath, { start, end })
   const webStream = new ReadableStream({
     start(controller) {
       stream.on('data', (chunk) => controller.enqueue(chunk))
       stream.on('end', () => {
         controller.close()
-        setTimeout(() => forgetJob(jobId), 5 * 60 * 1000)
+        // Delete temp file shortly after full delivery (or final byte range).
+        if (reachedTail) {
+          markDownloadDelivered(jobId)
+        }
       })
       stream.on('error', (err) => controller.error(err))
     },
@@ -69,13 +88,20 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     },
   })
 
+  const headers: Record<string, string> = {
+    'Content-Type': mime,
+    'Content-Disposition': disposition,
+    'Content-Length': String(contentLength),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+    ...cors,
+  }
+  if (isPartial) {
+    headers['Content-Range'] = `bytes ${start}-${end}/${total}`
+  }
+
   return new Response(webStream, {
-    headers: {
-      'Content-Type': mime,
-      'Content-Disposition': disposition,
-      'Content-Length': String(stat.size),
-      'Cache-Control': 'no-store',
-      ...cors,
-    },
+    status: isPartial ? 206 : 200,
+    headers,
   })
 }

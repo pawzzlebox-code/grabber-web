@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { fetchVideoInfo } from '@/lib/downloads'
+import { fetchVideoInfo, QueueFullError } from '@/lib/downloads'
 import {
   corsHeadersFor,
   isAllowedOrigin,
@@ -40,6 +40,9 @@ export async function GET(req: NextRequest) {
     const videos = await fetchVideoInfo(checkedUrl.url, 0, checkedReferer.referer)
     return NextResponse.json({ videos }, { headers })
   } catch (err: any) {
+    if (err instanceof QueueFullError) {
+      return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
+    }
     return NextResponse.json({ error: sanitizePublicError(err) }, { status: 500, headers })
   }
 }

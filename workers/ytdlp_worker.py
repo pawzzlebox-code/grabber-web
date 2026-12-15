@@ -108,6 +108,23 @@ def make_post_hook(ctx):
     return hook
 
 
+DEFAULT_MAX_FILESIZE = int(os.environ.get('MAX_FILESIZE_BYTES', str(500 * 1024 * 1024)))
+DEFAULT_MAX_DURATION = int(os.environ.get('MAX_DURATION_SEC', '2700'))
+
+
+def make_match_filter(max_duration):
+    """Reject live streams and overly long videos before any bytes download (BUG-10)."""
+    def _filter(info, *, incomplete=False):
+        if info.get('is_live') or info.get('live_status') in ('is_live', 'is_upcoming'):
+            return 'Live streams are not supported.'
+        duration = info.get('duration')
+        if duration and max_duration and duration > max_duration:
+            mins = max(1, int(round(max_duration / 60)))
+            return f'Video exceeds the {mins}-minute duration limit.'
+        return None
+    return _filter
+
+
 def run_download(cmd):
     ctx = JobContext(cmd['job_id'])
     # Fake Chrome's TLS/HTTP/2 fingerprint via curl-cffi when available.
@@ -171,6 +188,8 @@ def run_download(cmd):
         # Enable YouTube's signature/n challenge solver. Without ejs:github
         # YouTube returns only storyboards for most modern videos.
         'remote_components': ['ejs:github'],
+        'max_filesize': int(cmd.get('max_filesize') or DEFAULT_MAX_FILESIZE),
+        'match_filter': make_match_filter(int(cmd.get('max_duration') or DEFAULT_MAX_DURATION)),
         # NOTE: we deliberately do NOT pin player_client. yt-dlp's default set
         # (android_sdkless,web,web_safari) is already the fastest combo that
         # yields downloadable formats without a PO token — benchmarks showed

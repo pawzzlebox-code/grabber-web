@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getPhotoJob } from '@/lib/photos'
+import { getPhotoJob, markPhotoFileServed } from '@/lib/photos'
 import { corsHeadersFor, isAllowedOrigin } from '@/lib/security'
 import fs from 'fs'
 import path from 'path'
@@ -47,10 +47,15 @@ export async function GET(req: NextRequest, { params }: { params: { id: string; 
 
   const stat = fs.statSync(filePath)
   const stream = fs.createReadStream(filePath)
+  const isFullFile = !variant
+  const jobId = params.id
   const webStream = new ReadableStream({
     start(controller) {
       stream.on('data', (chunk) => controller.enqueue(chunk))
-      stream.on('end', () => controller.close())
+      stream.on('end', () => {
+        controller.close()
+        if (isFullFile) markPhotoFileServed(jobId, idx)
+      })
       stream.on('error', (err) => controller.error(err))
     },
     cancel() { stream.destroy() },

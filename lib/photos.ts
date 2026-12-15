@@ -1,10 +1,6 @@
-// gallery-dl integration for the droplet — sister to lib/downloads.ts.
-// Spawns gallery-dl, captures the saved-file paths as it works, exposes a
-// PhotoJob state machine that the API routes serve.
-//
-// Output convention: gallery-dl prints "# <abs path>" per file it saves to
-// stdout. We collect those paths, expose them to the client, and let the
-// client fetch each via /api/photos/:id/file/:index.
+// gallery-dl integration for public photo/carousel downloads.
+// Enforces hard caps (item range, per-file size, process timeout, concurrency
+// queue) and ephemeral storage (evicts both disk dirs and in-memory Map entries).
 
 import { spawn, ChildProcess } from 'child_process'
 import path from 'path'
@@ -12,18 +8,21 @@ import fs from 'fs'
 import os from 'os'
 import { sanitizePublicError } from './security'
 
+export class PhotoQueueFullError extends Error {
+  readonly statusCode = 503
+  constructor(message = 'Photo server is busy. Please try again in a moment.') {
+    super(message)
+    this.name = 'PhotoQueueFullError'
+  }
+}
+
 export interface PhotoFile {
   name: string
   size: number
   fullPath: string
   kind: 'photo' | 'video'
-  // Videos only, from ffprobe shortly after the file lands. The phone uses the
-  // codec to decide whether iOS Photos needs a re-encode (VP9/AV1 → H.264).
   codec?: string
   duration?: number
-  // A 32px square preview, so the phone can draw the item's tile (pixelated,
-  // scanning in) before the full file has arrived. Videos also get a poster
-  // frame for the finished tile, since an <img> can't show an MP4.
   thumbPath?: string
   posterPath?: string
 }
@@ -31,49 +30,94 @@ export interface PhotoFile {
 export interface PhotoJob {
   id: string
   url: string
-  // 'done' is only set once every file has been probed and previewed — the
-  // client stops polling at 'done', and needs each video's codec by then.
   status: 'downloading' | 'done' | 'error'
   files: PhotoFile[]
   error?: string
   createdAt: number
+  finishedAt?: number
+  cancelled?: boolean
   proc?: ChildProcess
-  // From gallery-dl's per-file metadata (--write-metadata).
-  author?: string     // "@handle"
-  site?: string       // gallery-dl category: instagram, twitter, …
-  expected?: number   // items the post claims to have — a hint, it can overcount
-  // Serialises ffprobe/ffmpeg work for this job: the droplet has one vCPU and
-  // a carousel can land several files at once.
+  timeoutTimer?: ReturnType<typeof setTimeout>
+  deleteTimer?: ReturnType<typeof setTimeout>
+  servedIndexes?: Set<number>
+  author?: string
+  site?: string
+  expected?: number
   prep?: Promise<void>
 }
 
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv'])
+
+const PHOTO_MAX_AGE_MS = parseInt(process.env.PHOTO_MAX_AGE_MS || String(15 * 60 * 1000), 10)
+const PHOTO_POST_DELIVERY_GRACE_MS = parseInt(process.env.POST_DELIVERY_GRACE_MS || String(2 * 60 * 1000), 10)
+const PHOTO_TIMEOUT_MS = parseInt(process.env.PHOTO_TIMEOUT_MS || String(60 * 1000), 10)
+const MAX_PHOTO_ITEMS = Math.max(1, parseInt(process.env.MAX_PHOTO_ITEMS || '20', 10))
+const MAX_PHOTO_FILE_MB = Math.max(1, parseInt(process.env.MAX_PHOTO_FILE_MB || '50', 10))
+const MAX_CONCURRENT_PHOTOS = Math.max(1, parseInt(process.env.MAX_CONCURRENT_PHOTOS || '2', 10))
+const MAX_PHOTO_QUEUE = Math.max(1, parseInt(process.env.MAX_PHOTO_QUEUE || '10', 10))
+const MIN_FREE_BYTES = parseInt(process.env.MIN_FREE_BYTES || String(200 * 1024 * 1024), 10)
 
 const photoJobs = new Map<string, PhotoJob>()
 const PHOTOS_DIR = path.join(os.tmpdir(), 'grabber-photos')
 
 if (!fs.existsSync(PHOTOS_DIR)) fs.mkdirSync(PHOTOS_DIR, { recursive: true })
 
-// Cleanup old job dirs every 10 min; matches the existing downloads sweeper.
-const ORPHAN_MAX_AGE_MS = 60 * 60 * 1000
-setInterval(() => {
-  if (!fs.existsSync(PHOTOS_DIR)) return
-  const now = Date.now()
-  let entries: string[]
-  try { entries = fs.readdirSync(PHOTOS_DIR) } catch { return }
-  for (const name of entries) {
-    const full = path.join(PHOTOS_DIR, name)
-    let stat: fs.Stats
-    try { stat = fs.statSync(full) } catch { continue }
-    if (now - stat.mtimeMs < ORPHAN_MAX_AGE_MS) continue
-    try {
-      fs.rmSync(full, { recursive: true, force: true })
-      console.log(`[photos-sweeper] deleted ${name}`)
-    } catch {}
-  }
-}, 10 * 60 * 1000)
+let runningPhotos = 0
+const photoQueue: Array<{ id: string; start: () => void }> = []
 
-// Total bytes used by the photos temp dir (recursive). Scoped to PHOTOS_DIR.
+function drainPhotoQueue() {
+  while (runningPhotos < MAX_CONCURRENT_PHOTOS && photoQueue.length > 0) {
+    const next = photoQueue.shift()!
+    const job = photoJobs.get(next.id)
+    if (!job || job.cancelled) continue
+    runningPhotos++
+    next.start()
+  }
+}
+
+/**
+ * Sweep expired in-memory photoJobs entries AND orphaned directories older than
+ * PHOTO_MAX_AGE_MS (fixes BUG-04 unbounded Map memory leak).
+ */
+export function sweepExpiredPhotos(now = Date.now()): { removedJobs: number; removedDirs: number } {
+  let removedJobs = 0
+  let removedDirs = 0
+
+  for (const [id, job] of photoJobs) {
+    if (job.status === 'downloading') continue
+    const refTime = job.finishedAt || job.createdAt
+    if (now - refTime >= PHOTO_MAX_AGE_MS) {
+      deletePhotoJob(id)
+      removedJobs++
+    }
+  }
+
+  if (fs.existsSync(PHOTOS_DIR)) {
+    let entries: string[] = []
+    try { entries = fs.readdirSync(PHOTOS_DIR) } catch {}
+    for (const name of entries) {
+      const existing = photoJobs.get(name)
+      if (existing && existing.status === 'downloading') continue
+      const full = path.join(PHOTOS_DIR, name)
+      let stat: fs.Stats
+      try { stat = fs.statSync(full) } catch { continue }
+      if (now - stat.mtimeMs < PHOTO_MAX_AGE_MS) continue
+      try {
+        fs.rmSync(full, { recursive: true, force: true })
+        photoJobs.delete(name)
+        removedDirs++
+      } catch {}
+    }
+  }
+
+  return { removedJobs, removedDirs }
+}
+
+const photoSweepInterval = setInterval(() => {
+  try { sweepExpiredPhotos() } catch {}
+}, 60 * 1000)
+photoSweepInterval.unref?.()
+
 export function photosDirBytes(): number {
   let total = 0
   const walk = (dir: string) => {
@@ -89,8 +133,6 @@ export function photosDirBytes(): number {
   return total
 }
 
-// Manual reclaim — delete every photo job dir EXCEPT ones still downloading.
-// Scoped strictly to PHOTOS_DIR. Returns bytes freed.
 export function reclaimPhotoSpace(): number {
   let freed = 0
   if (!fs.existsSync(PHOTOS_DIR)) return 0
@@ -101,10 +143,9 @@ export function reclaimPhotoSpace(): number {
   let entries: string[]
   try { entries = fs.readdirSync(PHOTOS_DIR) } catch { return 0 }
   for (const name of entries) {
-    if (activeIds.has(name)) continue // job dir is named by id; keep in-progress
+    if (activeIds.has(name)) continue
     const full = path.join(PHOTOS_DIR, name)
     try {
-      // Sum sizes before removing for the freed total.
       const sizeOf = (p: string): number => {
         let s = 0
         let es: fs.Dirent[]
@@ -120,18 +161,10 @@ export function reclaimPhotoSpace(): number {
       fs.rmSync(full, { recursive: true, force: true })
     } catch {}
   }
-  // Drop reclaimed jobs from the registry.
   for (const [jid, j] of photoJobs) {
     if (j.status !== 'downloading') photoJobs.delete(jid)
   }
   return freed
-}
-
-function isTwitterUrl(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.replace('www.', '')
-    return host === 'twitter.com' || host === 'x.com' || host === 't.co'
-  } catch { return false }
 }
 
 function proxyArgs(url?: string): string[] {
@@ -140,7 +173,6 @@ function proxyArgs(url?: string): string[] {
   if (url) {
     try {
       const host = new URL(url).hostname.replace('www.', '')
-      // YouTube etc. bypass — same list as downloads.ts.
       const bypass = ['twitter.com', 'x.com', 't.co', 'instagram.com',
         'youtube.com', 'youtu.be', 'm.youtube.com']
       if (bypass.some(h => host === h || host.endsWith('.' + h))) return []
@@ -153,12 +185,10 @@ export function getPhotoJob(id: string): PhotoJob | undefined {
   return photoJobs.get(id)
 }
 
-/** Photo jobs held in memory, collected or not; a restart would lose them. */
 export function photoJobCount(): number {
   return photoJobs.size
 }
 
-/** Active (in-flight) photo jobs, for internal idle health checks. */
 export function activePhotoJobCount(): number {
   let active = 0
   for (const j of photoJobs.values()) {
@@ -169,12 +199,31 @@ export function activePhotoJobCount(): number {
 
 export function deletePhotoJob(id: string) {
   const job = photoJobs.get(id)
-  if (!job) return
+  if (job) {
+    if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
+    if (job.deleteTimer) { clearTimeout(job.deleteTimer); job.deleteTimer = undefined }
+  }
   const dir = path.join(PHOTOS_DIR, id)
   if (fs.existsSync(dir)) {
     try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
   }
   photoJobs.delete(id)
+}
+
+/**
+ * Track served full-size files; once all files of a completed photo job have
+ * been fetched by the client, schedule deletion after the short grace window.
+ */
+export function markPhotoFileServed(id: string, index: number, graceMs = PHOTO_POST_DELIVERY_GRACE_MS) {
+  const job = photoJobs.get(id)
+  if (!job || job.status !== 'done') return
+  if (!job.servedIndexes) job.servedIndexes = new Set()
+  job.servedIndexes.add(index)
+  if (job.servedIndexes.size >= job.files.length && job.files.length > 0) {
+    if (job.deleteTimer) clearTimeout(job.deleteTimer)
+    job.deleteTimer = setTimeout(() => deletePhotoJob(id), graceMs)
+    job.deleteTimer.unref?.()
+  }
 }
 
 function freeDiskBytes(): number | null {
@@ -197,8 +246,6 @@ function run(cmd: string, args: string[]): Promise<{ code: number | null; stdout
   })
 }
 
-// gallery-dl writes "<file>.json" beside each file. One is enough for the post
-// fields; keep trying until a file's metadata turns up.
 function readMetadata(job: PhotoJob, file: PhotoFile) {
   if (job.author && job.site && job.expected) return
   try {
@@ -206,12 +253,13 @@ function readMetadata(job: PhotoJob, file: PhotoFile) {
     const handle = meta.username || meta.author?.name || meta.user?.name || meta.owner?.username
     if (handle && !job.author) job.author = '@' + String(handle).replace(/^@/, '')
     if (meta.category && !job.site) job.site = String(meta.category)
-    if (Number(meta.count) > 0 && !job.expected) job.expected = Number(meta.count)
+    if (Number(meta.count) > 0 && !job.expected) job.expected = Math.min(MAX_PHOTO_ITEMS, Number(meta.count))
   } catch {}
 }
 
 function prepareFile(job: PhotoJob, file: PhotoFile) {
   job.prep = (job.prep || Promise.resolve()).then(async () => {
+    if (job.cancelled) return
     readMetadata(job, file)
     if (file.kind === 'video') {
       const probe = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
@@ -222,11 +270,13 @@ function prepareFile(job: PhotoJob, file: PhotoFile) {
         const d = parseFloat(j.format?.duration)
         if (isFinite(d)) file.duration = d
       } catch {}
+      if (job.cancelled) return
       const poster = file.fullPath + '.poster.jpg'
       const p = await run('ffmpeg', ['-v', 'error', '-y', '-ss', '0.1', '-i', file.fullPath,
         '-frames:v', '1', '-vf', 'scale=480:-2', poster])
       if (p.code === 0 && fs.existsSync(poster)) file.posterPath = poster
     }
+    if (job.cancelled) return
     const thumb = file.fullPath + '.thumb.jpg'
     const t = await run('ffmpeg', ['-v', 'error', '-y', '-i', file.posterPath || file.fullPath,
       '-frames:v', '1', '-vf', 'scale=32:32:force_original_aspect_ratio=increase,crop=32:32', thumb])
@@ -234,7 +284,35 @@ function prepareFile(job: PhotoJob, file: PhotoFile) {
   }).catch(() => {})
 }
 
+/** Build bounded, injection-safe gallery-dl CLI arguments (BUG-06 & SEC-02). */
+export function buildGalleryDlArgs(jobDir: string, url: string): string[] {
+  return [
+    '-d', jobDir,
+    '--no-mtime',
+    '-D', jobDir,
+    '--write-metadata',
+    '--range', `1-${MAX_PHOTO_ITEMS}`,
+    '-o', `filesize-max=${MAX_PHOTO_FILE_MB}M`,
+    ...proxyArgs(url),
+    '--',
+    url,
+  ]
+}
+
 export function startPhotoJob(id: string, url: string): PhotoJob {
+  const free = freeDiskBytes()
+  if (free !== null && free < MIN_FREE_BYTES) {
+    reclaimPhotoSpace()
+    const after = freeDiskBytes()
+    if (after !== null && after < MIN_FREE_BYTES) {
+      throw new PhotoQueueFullError('Server storage is temporarily busy. Please try again in a moment.')
+    }
+  }
+
+  if (runningPhotos >= MAX_CONCURRENT_PHOTOS && photoQueue.length >= MAX_PHOTO_QUEUE) {
+    throw new PhotoQueueFullError()
+  }
+
   const jobDir = path.join(PHOTOS_DIR, id)
   if (!fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true })
 
@@ -247,98 +325,113 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
   }
   photoJobs.set(id, job)
 
-  // Disk guard — same 100MB floor as video downloads (photos are tiny anyway).
-  const free = freeDiskBytes()
-  if (free !== null && free < 100 * 1024 * 1024) {
-    job.status = 'error'
-    job.error = `Server low on disk (${(free / 1e9).toFixed(1)}GB free) — try again shortly.`
-    return job
+  const launch = () => {
+    if (job.cancelled) {
+      runningPhotos = Math.max(0, runningPhotos - 1)
+      drainPhotoQueue()
+      return
+    }
+
+    const args = buildGalleryDlArgs(jobDir, url)
+    console.log('[photos] Spawning gallery-dl for job', id)
+
+    const proc = spawn('gallery-dl', args, {
+      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+    })
+    job.proc = proc
+
+    let stderr = ''
+    let timedOut = false
+    let slotReleased = false
+    const releaseSlot = () => {
+      if (slotReleased) return
+      slotReleased = true
+      if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
+      runningPhotos = Math.max(0, runningPhotos - 1)
+      drainPhotoQueue()
+    }
+
+    job.timeoutTimer = setTimeout(() => {
+      timedOut = true
+      try { proc.kill('SIGKILL') } catch {}
+    }, PHOTO_TIMEOUT_MS)
+    job.timeoutTimer.unref?.()
+
+    proc.stdout?.on('data', (data: Buffer) => {
+      if (job.cancelled) return
+      const chunk = data.toString()
+      for (const raw of chunk.split(/\r?\n/)) {
+        const line = raw.trim()
+        if (!line) continue
+        const candidate = line.startsWith('#') ? line.replace(/^#\s*/, '') : line
+        if (candidate.startsWith('[')) continue
+        if (/^([A-Za-z]:[\\/]|\/)/.test(candidate)) {
+          if (job.files.length >= MAX_PHOTO_ITEMS) continue
+          if (!fs.existsSync(candidate)) continue
+          let size = 0
+          try { size = fs.statSync(candidate).size } catch {}
+          const file: PhotoFile = {
+            name: path.basename(candidate),
+            size,
+            fullPath: candidate,
+            kind: VIDEO_EXT.has(path.extname(candidate).toLowerCase()) ? 'video' : 'photo',
+          }
+          job.files.push(file)
+          prepareFile(job, file)
+        }
+      }
+    })
+
+    proc.stderr?.on('data', (data: Buffer) => {
+      stderr += data.toString()
+    })
+
+    proc.on('error', (err) => {
+      console.error('[photos] spawn error:', err.message)
+      job.proc = undefined
+      releaseSlot()
+      if (job.cancelled) return
+      job.status = 'error'
+      job.finishedAt = Date.now()
+      job.error = (err as any).code === 'ENOENT'
+        ? 'Photo extractor is not available on this server.'
+        : sanitizePublicError(err)
+    })
+
+    proc.on('close', (code) => {
+      job.proc = undefined
+      releaseSlot()
+      if (job.cancelled) return
+      const finish = () => {
+        if (job.cancelled) return
+        for (const f of job.files) readMetadata(job, f)
+        job.finishedAt = Date.now()
+        if (timedOut && job.files.length === 0) {
+          job.status = 'error'
+          job.error = 'Timed out fetching media. Try a single post link instead of a full profile.'
+        } else if ((code === 0 || timedOut) && job.files.length > 0) {
+          job.status = 'done'
+          console.log(`[photos] job ${id} done — ${job.files.length} files`)
+        } else if (code === 0 && job.files.length === 0) {
+          job.status = 'error'
+          job.error = 'No downloadable media found — post may be private or unsupported.'
+        } else {
+          job.status = 'error'
+          const errLine = stderr.split('\n').filter(l => l.toLowerCase().includes('error')).pop()
+            || stderr.trim().split('\n').pop() || ''
+          job.error = sanitizePublicError(errLine.trim() || `Photo download failed (code ${code})`)
+        }
+      }
+      ;(job.prep || Promise.resolve()).then(finish, finish)
+    })
   }
 
-  const args = [
-    '-d', jobDir,
-    '--no-mtime',
-    // Flatten so all files land directly in jobDir, no nested extractor
-    // subdirs. Easier to enumerate + serve.
-    '-D', jobDir,
-    // "<file>.json" per file: the author, site and item count for the card.
-    '--write-metadata',
-    ...proxyArgs(url),
-    // End of options — prevents any URL starting with '-' from being parsed as a flag.
-    '--',
-    url,
-  ]
-  // gallery-dl needs PYTHONUNBUFFERED=1 to flush stdout as it works; otherwise
-  // Python block-buffers when stdout is piped and nothing emerges until exit.
-  console.log('[photos] Spawning gallery-dl:', args.join(' '))
-
-  const proc = spawn('gallery-dl', args, {
-    env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
-  })
-  job.proc = proc
-
-  let stderr = ''
-
-  proc.stdout?.on('data', (data: Buffer) => {
-    const chunk = data.toString()
-    for (const raw of chunk.split(/\r?\n/)) {
-      const line = raw.trim()
-      if (!line) continue
-      // gallery-dl prefixes saved files with "# "; strip it.
-      let candidate = line.startsWith('#') ? line.replace(/^#\s*/, '') : line
-      if (candidate.startsWith('[')) continue
-      // Accept absolute paths (Windows or POSIX style).
-      if (/^([A-Za-z]:[\\/]|\/)/.test(candidate)) {
-        if (!fs.existsSync(candidate)) continue
-        let size = 0
-        try { size = fs.statSync(candidate).size } catch {}
-        const file: PhotoFile = {
-          name: path.basename(candidate),
-          size,
-          fullPath: candidate,
-          kind: VIDEO_EXT.has(path.extname(candidate).toLowerCase()) ? 'video' : 'photo',
-        }
-        job.files.push(file)
-        prepareFile(job, file)
-      }
-    }
-  })
-
-  proc.stderr?.on('data', (data: Buffer) => {
-    stderr += data.toString()
-  })
-
-  proc.on('error', (err) => {
-    console.error('[photos] spawn error:', err.message)
-    job.status = 'error'
-    job.error = (err as any).code === 'ENOENT'
-      ? 'gallery-dl not installed on server'
-      : err.message
-    job.proc = undefined
-    void isTwitterUrl
-  })
-
-  proc.on('close', (code) => {
-    job.proc = undefined
-    const finish = () => {
-      // A file whose metadata wasn't written yet when it was first prepared.
-      for (const f of job.files) readMetadata(job, f)
-      if (code === 0 && job.files.length > 0) {
-        job.status = 'done'
-        console.log(`[photos] job ${id} done — ${job.files.length} files`)
-      } else if (code === 0 && job.files.length === 0) {
-        job.status = 'error'
-        job.error = 'gallery-dl found nothing — site unsupported or content private'
-      } else {
-        job.status = 'error'
-        const errLine = stderr.split('\n').filter(l => l.toLowerCase().includes('error')).pop()
-          || stderr.trim().split('\n').pop() || ''
-        job.error = sanitizePublicError(errLine.trim() || `gallery-dl exited with code ${code}`)
-      }
-    }
-    // Wait for the last files' probes and previews before calling it done.
-    ;(job.prep || Promise.resolve()).then(finish, finish)
-  })
+  if (runningPhotos < MAX_CONCURRENT_PHOTOS) {
+    runningPhotos++
+    launch()
+  } else {
+    photoQueue.push({ id, start: launch })
+  }
 
   return job
 }
@@ -346,8 +439,11 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
 export function cancelPhotoJob(id: string) {
   const job = photoJobs.get(id)
   if (!job) return
+  job.cancelled = true
+  const qIdx = photoQueue.findIndex(q => q.id === id)
+  if (qIdx >= 0) photoQueue.splice(qIdx, 1)
   if (job.proc) {
-    try { job.proc.kill('SIGINT') } catch {}
+    try { job.proc.kill('SIGKILL') } catch {}
     job.proc = undefined
   }
   deletePhotoJob(id)

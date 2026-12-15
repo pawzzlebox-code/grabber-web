@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { startDownload } from '@/lib/downloads'
+import { startDownload, QueueFullError, ServerBusyError } from '@/lib/downloads'
 import { v4 as uuid } from 'uuid'
 import {
   corsHeadersFor,
@@ -82,6 +82,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ id }, { headers })
   } catch (err: any) {
+    if (err instanceof QueueFullError || err instanceof ServerBusyError) {
+      return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
+    }
     return NextResponse.json({ error: sanitizePublicError(err) }, { status: 500, headers })
   }
 }

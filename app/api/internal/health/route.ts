@@ -3,8 +3,9 @@
 // Never returns URLs, tracebacks, proxy config, or user data.
 
 import { NextRequest, NextResponse } from 'next/server'
-import { activeDownloadCount, diskStats } from '@/lib/downloads'
-import { activePhotoJobCount } from '@/lib/photos'
+import { activeDownloadCount, diskStats, downloadsDirBytes } from '@/lib/downloads'
+import { activePhotoJobCount, photosDirBytes } from '@/lib/photos'
+import { poolStats } from '@/lib/ytdlp-pool'
 import { isInternalHealthAuthorized } from '@/lib/security'
 
 export const dynamic = 'force-dynamic'
@@ -19,6 +20,8 @@ export async function GET(req: NextRequest) {
     ok: true,
     activeVideoJobs: activeDownloadCount(),
     activePhotoJobs: activePhotoJobCount(),
+    pools: poolStats(),
+    tempBytes: downloadsDirBytes() + photosDirBytes(),
     diskFreeBytes: disk?.freeBytes ?? null,
     diskTotalBytes: disk?.totalBytes ?? null,
   }, {

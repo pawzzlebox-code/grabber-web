@@ -1,0 +1,77 @@
+// Disk-free streaming proxy for progressive media URLs whose CDN blocks browser
+// CORS (Phase 2A). Streams bytes straight from upstream to the client without
+// touching server disk; validates every redirect hop against SSRF.
+
+import { NextRequest, NextResponse } from 'next/server'
+import {
+  corsHeadersFor,
+  isAllowedOrigin,
+  sanitizePublicError,
+  validateOptionalReferer,
+  validatePublicUrl,
+} from '@/lib/security'
+import { fetchValidatedMediaStream, StreamProxyError } from '@/lib/stream-proxy'
+
+export const dynamic = 'force-dynamic'
+
+export async function OPTIONS(req: NextRequest) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return new NextResponse(null, { status: 403 })
+  }
+  return new NextResponse(null, { status: 204, headers: corsHeadersFor(origin, 'GET, OPTIONS') })
+}
+
+export async function GET(req: NextRequest) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
+  }
+  const cors = corsHeadersFor(origin, 'GET, OPTIONS')
+
+  const checkedUrl = await validatePublicUrl(req.nextUrl.searchParams.get('url'))
+  if (!checkedUrl.ok) {
+    return NextResponse.json({ error: checkedUrl.error }, { status: 400, headers: cors })
+  }
+
+  const checkedRef = await validateOptionalReferer(req.nextUrl.searchParams.get('referer'))
+  if (!checkedRef.ok) {
+    return NextResponse.json({ error: checkedRef.error }, { status: 400, headers: cors })
+  }
+
+  const rawName = (req.nextUrl.searchParams.get('filename') || 'video.mp4').slice(0, 180)
+  const asciiName = rawName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_')
+  const inline = req.nextUrl.searchParams.get('inline') === '1'
+
+  try {
+    const { response } = await fetchValidatedMediaStream({
+      url: checkedUrl.url,
+      referer: checkedRef.referer,
+      range: req.headers.get('range'),
+      signal: req.signal,
+    })
+
+    const outHeaders: Record<string, string> = {
+      'Content-Type': response.headers.get('content-type') || 'application/octet-stream',
+      'Content-Disposition': inline
+        ? 'inline'
+        : `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(rawName)}`,
+      'Cache-Control': 'no-store',
+      ...cors,
+    }
+    for (const h of ['content-length', 'content-range', 'accept-ranges']) {
+      const v = response.headers.get(h)
+      if (v) outHeaders[h] = v
+    }
+
+    return new Response(response.body, {
+      status: response.status,
+      headers: outHeaders,
+    })
+  } catch (err: any) {
+    if (err instanceof StreamProxyError) {
+      return NextResponse.json({ error: err.message }, { status: err.statusCode, headers: cors })
+    }
+    return NextResponse.json({ error: sanitizePublicError(err) }, { status: 502, headers: cors })
+  }
+}

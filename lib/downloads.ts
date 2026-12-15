@@ -2,8 +2,19 @@ import { spawn, ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { dispatchDownload, dispatchExtractInfo } from './ytdlp-pool'
+import { dispatchDownload, dispatchExtractInfo, QueueFullError } from './ytdlp-pool'
 import { sanitizePublicError } from './security'
+import { BoundedCache } from './cache'
+
+export { QueueFullError }
+
+export class ServerBusyError extends Error {
+  readonly statusCode = 503
+  constructor(message: string) {
+    super(message)
+    this.name = 'ServerBusyError'
+  }
+}
 
 export interface VideoInfo {
   id: string
@@ -42,8 +53,12 @@ export interface DownloadJob {
   error?: string
   listeners: Set<(data: any) => void>
   createdAt: number
+  finishedAt?: number
+  deliveredAt?: number
   process?: ChildProcess
   cancel?: () => void
+  stallTimer?: ReturnType<typeof setInterval>
+  deleteTimer?: ReturnType<typeof setTimeout>
   duration?: number
   logs: string[]
   srt?: string
@@ -69,8 +84,14 @@ export interface DownloadJob {
 const downloads = new Map<string, DownloadJob>()
 const TEMP_DIR = path.join(os.tmpdir(), 'grabber-downloads')
 
-// Minimum free disk to allow a new download.
-const MIN_FREE_BYTES = 100 * 1024 * 1024 // 100 MB
+// Ephemeral storage & resource caps (Stage 2)
+const MIN_FREE_BYTES = parseInt(process.env.MIN_FREE_BYTES || String(200 * 1024 * 1024), 10) // 200 MB floor
+const MAX_TEMP_BYTES = parseInt(process.env.MAX_TEMP_BYTES || String(2 * 1024 * 1024 * 1024), 10) // 2 GB temp budget
+const JOB_MAX_AGE_MS = parseInt(process.env.JOB_MAX_AGE_MS || String(15 * 60 * 1000), 10) // 15 min hard TTL
+const POST_DELIVERY_GRACE_MS = parseInt(process.env.POST_DELIVERY_GRACE_MS || String(2 * 60 * 1000), 10) // 2 min grace after stream
+const MAX_FILESIZE_BYTES = parseInt(process.env.MAX_FILESIZE_BYTES || String(500 * 1024 * 1024), 10) // 500 MB
+const MAX_DURATION_SEC = parseInt(process.env.MAX_DURATION_SEC || '2700', 10) // 45 min
+const ENABLE_SERVER_TRANSCODE = process.env.ENABLE_SERVER_TRANSCODE === 'true'
 
 // Returns free bytes on the TEMP_DIR filesystem, or null if it can't tell
 // (in which case callers should proceed rather than block).
@@ -188,40 +209,94 @@ if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true })
 }
 
-// Cleanup old files every 10 minutes
-setInterval(() => {
-  const now = Date.now()
+function isJobActive(j: DownloadJob): boolean {
+  return j.status === 'pending' || j.status === 'downloading' || j.status === 'converting' || j.status === 'subtitling'
+}
+
+/**
+ * Evict expired completed/errored jobs and orphaned temp files older than
+ * JOB_MAX_AGE_MS (15 min), and prune expired infoCache entries.
+ * Exported so unit tests can invoke deterministically.
+ */
+export function sweepExpiredDownloads(now = Date.now()): { removedJobs: number; removedOrphans: number } {
+  let removedJobs = 0
+  let removedOrphans = 0
+
   for (const [id, job] of downloads) {
-    // Remove completed/errored jobs after 30 minutes
-    if (now - job.createdAt > 30 * 60 * 1000 && job.status !== 'downloading') {
-      if (job.filePath && fs.existsSync(job.filePath)) {
-        try { fs.unlinkSync(job.filePath) } catch {}
-      }
-      downloads.delete(id)
+    if (isJobActive(job)) continue
+    const refTime = job.finishedAt || job.createdAt
+    if (now - refTime >= JOB_MAX_AGE_MS) {
+      deleteDownload(id)
+      removedJobs++
     }
   }
-}, 10 * 60 * 1000)
 
-// Disk-based orphan sweeper. Walks TEMP_DIR and deletes old files regardless
-// of in-memory Map state. Retention tightening happens in Stage 2.
-const ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000
-setInterval(() => {
-  if (!fs.existsSync(TEMP_DIR)) return
-  let entries: string[]
-  try { entries = fs.readdirSync(TEMP_DIR) } catch { return }
-  const now = Date.now()
-  for (const name of entries) {
-    const full = path.join(TEMP_DIR, name)
-    let stat: fs.Stats
-    try { stat = fs.statSync(full) } catch { continue }
-    if (!stat.isFile()) continue
-    if (now - stat.mtimeMs < ORPHAN_MAX_AGE_MS) continue
-    try {
-      fs.unlinkSync(full)
-      console.log(`[orphan-sweeper] deleted ${name} (age ${Math.round((now - stat.mtimeMs) / 60000)}min)`)
-    } catch {}
+  if (fs.existsSync(TEMP_DIR)) {
+    const activePrefixes: string[] = []
+    for (const [jid, j] of downloads) {
+      if (isJobActive(j)) activePrefixes.push(`${jid}_`)
+    }
+    let entries: string[] = []
+    try { entries = fs.readdirSync(TEMP_DIR) } catch {}
+    for (const name of entries) {
+      if (activePrefixes.some(p => name.startsWith(p))) continue
+      const full = path.join(TEMP_DIR, name)
+      let stat: fs.Stats
+      try { stat = fs.statSync(full) } catch { continue }
+      if (!stat.isFile()) continue
+      if (now - stat.mtimeMs < JOB_MAX_AGE_MS) continue
+      try {
+        fs.unlinkSync(full)
+        removedOrphans++
+      } catch {}
+    }
   }
-}, 10 * 60 * 1000)
+
+  infoCache.prune(now)
+  return { removedJobs, removedOrphans }
+}
+
+/**
+ * Keep temp storage below MAX_TEMP_BYTES and above MIN_FREE_BYTES by evicting
+ * oldest delivered jobs first, then oldest finished jobs + orphans.
+ * Returns true if space is available, false if active downloads alone saturate disk.
+ */
+export function enforceDiskBudget(maxTempBytes = MAX_TEMP_BYTES, minFreeBytes = MIN_FREE_BYTES): boolean {
+  const overBudget = () => {
+    const used = downloadsDirBytes()
+    const free = freeDiskBytes()
+    return used >= maxTempBytes || (free !== null && free < minFreeBytes)
+  }
+
+  if (!overBudget()) return true
+
+  // 1. Evict delivered jobs first (oldest delivered first)
+  const delivered = Array.from(downloads.values())
+    .filter(j => !isJobActive(j) && j.deliveredAt)
+    .sort((a, b) => (a.deliveredAt || 0) - (b.deliveredAt || 0))
+  for (const j of delivered) {
+    deleteDownload(j.id)
+    if (!overBudget()) return true
+  }
+
+  // 2. Evict remaining finished/errored jobs (oldest first) + orphans
+  const finished = Array.from(downloads.values())
+    .filter(j => !isJobActive(j))
+    .sort((a, b) => (a.finishedAt || a.createdAt) - (b.finishedAt || b.createdAt))
+  for (const j of finished) {
+    deleteDownload(j.id)
+    if (!overBudget()) return true
+  }
+
+  reclaimDiskSpace()
+  return !overBudget()
+}
+
+// Run ephemeral sweeper every 60 seconds (.unref() so tests/CLI exit cleanly).
+const sweepInterval = setInterval(() => {
+  try { sweepExpiredDownloads() } catch {}
+}, 60 * 1000)
+sweepInterval.unref?.()
 
 export function getDownload(id: string): DownloadJob | undefined {
   return downloads.get(id)
@@ -230,20 +305,30 @@ export function getDownload(id: string): DownloadJob | undefined {
 export function deleteDownload(id: string) {
   const job = downloads.get(id)
   if (!job) return
+  if (job.stallTimer) { clearInterval(job.stallTimer); job.stallTimer = undefined }
+  if (job.deleteTimer) { clearTimeout(job.deleteTimer); job.deleteTimer = undefined }
   if (job.filePath && fs.existsSync(job.filePath)) {
     try { fs.unlinkSync(job.filePath) } catch {}
   }
+  cleanupJobFiles(id)
   downloads.delete(id)
-  console.log(`[cleanup] Deleted job ${id}`)
 }
 
 /**
- * Drop the in-memory job but LEAVE the file on disk. Used once a download has
- * been streamed to the client: the bytes now belong to the gallery (24h, or
- * forever once shared), so deleting them here would defeat that.
+ * Schedule deletion of a completed job shortly after the client finishes
+ * receiving the file (2-min grace for accidental mobile share-sheet dismiss).
  */
+export function markDownloadDelivered(id: string, graceMs = POST_DELIVERY_GRACE_MS) {
+  const job = downloads.get(id)
+  if (!job) return
+  job.deliveredAt = Date.now()
+  if (job.deleteTimer) clearTimeout(job.deleteTimer)
+  job.deleteTimer = setTimeout(() => deleteDownload(id), graceMs)
+  job.deleteTimer.unref?.()
+}
+
 export function forgetJob(id: string) {
-  if (downloads.delete(id)) console.log(`[cleanup] Released job ${id} (file kept for gallery)`)
+  deleteDownload(id)
 }
 
 export function getAllDownloads(): DownloadJob[] {
@@ -368,11 +453,9 @@ function isChannelOrPlaylist(url: string): boolean {
   } catch { return false }
 }
 
-// Short-TTL metadata cache. Clipboard auto-detect + paste/Enter often request
-// the SAME url within seconds; this makes the repeat instant instead of a
-// second extraction.
-const infoCache = new Map<string, { videos: VideoInfo[]; ts: number }>()
-const INFO_CACHE_TTL_MS = 3 * 60 * 1000
+// Bounded LRU metadata cache (fixes BUG-05 unbounded memory leak).
+const INFO_CACHE_TTL_MS = 5 * 60 * 1000
+const infoCache = new BoundedCache<VideoInfo[]>(500, INFO_CACHE_TTL_MS)
 
 function buildVideoInfo(json: any, twitter: boolean, fallbackUrl: string, index?: number): VideoInfo {
   // Prefer the handle (uploader_id) over the display name — it's what users
@@ -402,8 +485,8 @@ export async function fetchVideoInfo(url: string, attempt = 0, referer?: string)
 
   // Serve a fresh-enough cached result instantly.
   const cached = infoCache.get(url)
-  if (cached && Date.now() - cached.ts < INFO_CACHE_TTL_MS) {
-    return cached.videos
+  if (cached) {
+    return cached
   }
 
   const twitter = isTwitterUrl(url)
@@ -417,51 +500,55 @@ export async function fetchVideoInfo(url: string, attempt = 0, referer?: string)
     const timeout = setTimeout(() => {
       if (settled) return
       settled = true
-      try { cancel() } catch {}
+      try { cancel?.() } catch {}
       reject(new Error('Timed out fetching video info. Check the URL and try again.'))
     }, 30000)
 
-    const cancel = dispatchExtractInfo(
-      { job_id: jobId, url, proxy, no_playlist: !twitter, referer },
-      {
-        onInfo: (info) => {
-          if (settled) return
-          settled = true
-          clearTimeout(timeout)
-          try {
-            // A playlist/multi-entry result carries `entries`; a single video
-            // is the dict itself. (We pass no_playlist for non-Twitter, so
-            // this is usually a single dict.)
-            const entries: any[] = Array.isArray(info?.entries) ? info.entries.filter(Boolean) : [info]
-            const videos = entries.map((e, i) =>
-              buildVideoInfo(e, twitter, url, entries.length > 1 ? i + 1 : undefined))
-            if (videos.length === 0) {
-              reject(new Error('No videos found'))
+    let cancel: (() => void) | null = null
+    try {
+      cancel = dispatchExtractInfo(
+        { job_id: jobId, url, proxy, no_playlist: !twitter, referer },
+        {
+          onInfo: (info) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timeout)
+            try {
+              const entries: any[] = Array.isArray(info?.entries) ? info.entries.filter(Boolean) : [info]
+              const videos = entries.map((e, i) =>
+                buildVideoInfo(e, twitter, url, entries.length > 1 ? i + 1 : undefined))
+              if (videos.length === 0) {
+                reject(new Error('No videos found'))
+                return
+              }
+              infoCache.set(url, videos)
+              resolve(videos)
+            } catch (e: any) {
+              console.error('[info] parse error:', e?.message)
+              reject(new Error('Failed to parse video info'))
+            }
+          },
+          onError: (message) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timeout)
+            console.error('[info] extract failed (attempt ' + (attempt + 1) + '):', message.slice(0, 300))
+            if (attempt < MAX_RETRIES && isRetryable(message)) {
+              console.log(`[info] Retrying (${attempt + 2}/${MAX_RETRIES + 1})...`)
+              setTimeout(() => {
+                fetchVideoInfo(url, attempt + 1, referer).then(resolve).catch(reject)
+              }, RETRY_DELAY_MS * (attempt + 1))
               return
             }
-            infoCache.set(url, { videos, ts: Date.now() })
-            resolve(videos)
-          } catch (e: any) {
-            console.error('[info] parse error:', e?.message)
-            reject(new Error('Failed to parse video info'))
-          }
+            reject(new Error(sanitizePublicError(message)))
+          },
         },
-        onError: (message) => {
-          if (settled) return
-          settled = true
-          clearTimeout(timeout)
-          console.error('[info] extract failed (attempt ' + (attempt + 1) + '):', message.slice(0, 300))
-          if (attempt < MAX_RETRIES && isRetryable(message)) {
-            console.log(`[info] Retrying (${attempt + 2}/${MAX_RETRIES + 1})...`)
-            setTimeout(() => {
-              fetchVideoInfo(url, attempt + 1, referer).then(resolve).catch(reject)
-            }, RETRY_DELAY_MS * (attempt + 1))
-            return
-          }
-          reject(new Error(sanitizePublicError(message)))
-        },
-      },
-    )
+      )
+    } catch (err) {
+      settled = true
+      clearTimeout(timeout)
+      reject(err)
+    }
   })
 }
 
@@ -534,6 +621,7 @@ async function transcodeIfNotIosCompat(job: DownloadJob, onComplete: () => void)
 
   await acquireFfmpegSlot()
   const finish = () => { releaseFfmpegSlot(); onComplete() }
+  if (job.cancelled || !fs.existsSync(inputPath)) { finish(); return }
 
   const outputPath = inputPath.replace(/\.[^.]+$/, '_h264.mp4')
   const args = [
@@ -630,6 +718,7 @@ async function convertToVertical(job: DownloadJob, onComplete: () => void): Prom
     releaseFfmpegSlot()
     originalOnComplete()
   }
+  if (job.cancelled || !fs.existsSync(inputPath)) { finish(); return }
 
   log(`Input: ${inputPath}`)
   log(`File exists: ${fs.existsSync(inputPath)}`)
@@ -760,6 +849,12 @@ async function convertToVertical(job: DownloadJob, onComplete: () => void): Prom
 // API keys/quota. Subtitle burning is handled client-side (BYO .srt upload or
 // local WebCodecs pipeline).
 export function startDownload(id: string, url: string, formatId?: string, title?: string, thumbnail?: string, playlistIndex?: number, verticalPad?: boolean, duration?: number, _burnSubtitles?: boolean, instantMode?: boolean, referer?: string): DownloadJob {
+  // Enforce disk watermark budget BEFORE registering a new job (BUG-07).
+  // Evicts delivered/finished jobs first; rejects with 503 if active jobs alone fill disk.
+  if (!enforceDiskBudget()) {
+    throw new ServerBusyError('Server storage is temporarily busy. Please try again in a moment.')
+  }
+
   const job: DownloadJob = {
     id, url,
     title: title || 'Downloading...',
@@ -772,23 +867,6 @@ export function startDownload(id: string, url: string, formatId?: string, title?
     logs: [],
   }
   downloads.set(id, job)
-
-  // Disk guard — if the server is nearly full, first auto-reclaim completed
-  // and orphaned files, then re-check. Only refuse if it's STILL tight after
-  // cleanup (i.e. active downloads alone are filling the disk).
-  let freeBytes = freeDiskBytes()
-  if (freeBytes !== null && freeBytes < MIN_FREE_BYTES) {
-    const reclaimed = reclaimDiskSpace()
-    freeBytes = freeDiskBytes()
-    if (freeBytes !== null && freeBytes < MIN_FREE_BYTES) {
-      job.status = 'error'
-      job.error = `Server low on disk (${(freeBytes / 1e9).toFixed(1)}GB free after cleanup) — a download may be in progress; try again shortly or pick a lower quality.`
-      notify(job, { type: 'error', message: job.error })
-      console.warn(`[downloads] refused job ${id}: ${(freeBytes / 1e9).toFixed(2)}GB free after reclaiming ${(reclaimed / 1e9).toFixed(2)}GB`)
-      return job
-    }
-    console.log(`[downloads] disk recovered to ${(freeBytes! / 1e9).toFixed(2)}GB free, proceeding with job ${id}`)
-  }
 
   const twitter = isTwitterUrl(url)
   const defaultFmt = twitter ? 'b' : 'bestvideo*+bestaudio/best'
@@ -834,166 +912,175 @@ export function startDownload(id: string, url: string, formatId?: string, title?
     }
     console.log(`[downloads] job ${id} attempt ${attempt + 1}/${MAX_RETRIES + 1} → format="${activeFormat}" proxy=${proxy ? 'configured' : 'none'} host=${hostname}`)
 
-    // Stall detector: if no progress event fires within 90s, the stream
-    // fetch is almost certainly being throttled/RSTed by YouTube/CDN.
-    // Kill the worker and surface a clear error rather than letting the
-    // user stare at "Extracting..." indefinitely.
     let lastProgressAt = Date.now()
     const STALL_TIMEOUT_MS = 90 * 1000
     let cancelFnLocal: (() => void) | null = null
+    if (job.stallTimer) { clearInterval(job.stallTimer); job.stallTimer = undefined }
     const stallTimer = setInterval(() => {
+      if (job.cancelled) {
+        clearInterval(stallTimer)
+        if (job.stallTimer === stallTimer) job.stallTimer = undefined
+        return
+      }
       if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS && job.status === 'downloading') {
         clearInterval(stallTimer)
+        if (job.stallTimer === stallTimer) job.stallTimer = undefined
         if (cancelFnLocal) {
           try { cancelFnLocal() } catch {}
         }
         job.status = 'error'
+        job.finishedAt = Date.now()
         job.error = 'Download stalled (no progress for 90s). Please try again or pick a lower quality.'
         if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
-        console.error(
-          `\n[debug] ===== job ${id} STALLED (90s no progress) =====\n` +
-          `  url:     ${url}\n` +
-          `  format:  ${activeFormat}\n` +
-          `  proxy:   ${proxy || 'NONE (direct from this server IP)'}\n` +
-          `  reached: ${job.percent}%  ${job.totalSize || ''}\n` +
-          `  hint:    no bytes for 90s — the CDN is likely throttling/RSTing this exit IP.\n` +
-          `[debug] ===============================================\n`,
-        )
+        console.error(`[downloads] job ${id} stalled after 90s host=${hostname} pct=${job.percent}%`)
         notify(job, { type: 'error', message: job.error })
-        cleanupJobFiles(id) // reclaim the stalled download's fragments
+        cleanupJobFiles(id)
       }
     }, 10_000)
+    stallTimer.unref?.()
+    job.stallTimer = stallTimer
 
-    // Detect audio-only requests so the worker can run the MP3 postprocessor.
-    // Phone sends formatId='ba' for the Audio Only preset; also catch
-    // bestaudio / explicit audio format ids defensively.
     const audioOnly = formatId === 'ba'
       || formatId === 'bestaudio'
       || /^(?:bestaudio|ba)(?:\[|\b|$)/i.test(formatId || '')
 
-    const cancelFn = dispatchDownload(
-      {
-        job_id: id,
-        url,
-        format: activeFormat,
-        outtmpl: path.join(TEMP_DIR, `${id}_%(title).80B.%(ext)s`),
-        proxy,
-        playlist_items: (!twitter || playlistIndex === undefined) ? undefined : playlistIndex,
-        no_playlist: !twitter,
-        audio_only: audioOnly,
-        referer,
-      },
-      {
-        onStatus: (message) => {
-          job.speed = message
-          notify(job, { type: 'status', message })
+    let cancelFn: () => void
+    try {
+      cancelFn = dispatchDownload(
+        {
+          job_id: id,
+          url,
+          format: activeFormat,
+          outtmpl: path.join(TEMP_DIR, `${id}_%(title).80B.%(ext)s`),
+          proxy,
+          playlist_items: (!twitter || playlistIndex === undefined) ? undefined : playlistIndex,
+          no_playlist: !twitter,
+          audio_only: audioOnly,
+          referer,
+          max_filesize: MAX_FILESIZE_BYTES,
+          max_duration: MAX_DURATION_SEC,
         },
-        onProgress: (p) => {
-          lastProgressAt = Date.now()
-          job.percent = p.percent
-          job.speed = formatSpeed(p.speed_bps)
-          job.eta = formatEta(p.eta)
-          job.totalSize = formatBytes(p.total_bytes)
-          notify(job, {
-            type: 'progress',
-            percent: job.percent,
-            totalSize: job.totalSize,
-            speed: job.speed,
-            eta: job.eta,
-          })
-        },
-        onDone: (filepath) => {
-          clearInterval(stallTimer)
-          if (job.cancelled) return
-          job.cancel = undefined
-          if (!filepath) {
-            job.status = 'error'
-            job.error = 'no filepath returned'
-            notify(job, { type: 'error', message: job.error })
-            return
-          }
-          // Reject suspiciously small outputs — yt-dlp sometimes writes a
-          // YouTube error page or a partial-RST stub and reports success.
-          // Anything under 1 KB is not a real video.
-          try {
-            const sz = fs.statSync(filepath).size
-            if (sz < 1024) {
-              try { fs.unlinkSync(filepath) } catch {}
+        {
+          onStatus: (message) => {
+            job.speed = message
+            notify(job, { type: 'status', message })
+          },
+          onProgress: (p) => {
+            lastProgressAt = Date.now()
+            job.percent = p.percent
+            job.speed = formatSpeed(p.speed_bps)
+            job.eta = formatEta(p.eta)
+            job.totalSize = formatBytes(p.total_bytes)
+            notify(job, {
+              type: 'progress',
+              percent: job.percent,
+              totalSize: job.totalSize,
+              speed: job.speed,
+              eta: job.eta,
+            })
+          },
+          onDone: (filepath) => {
+            clearInterval(stallTimer)
+            if (job.stallTimer === stallTimer) job.stallTimer = undefined
+            if (job.cancelled) return
+            job.cancel = undefined
+            if (!filepath) {
               job.status = 'error'
-              job.error = 'Upstream returned an empty or incomplete file. Please try again.'
+              job.finishedAt = Date.now()
+              job.error = 'No file returned by extractor.'
               notify(job, { type: 'error', message: job.error })
               return
             }
-          } catch {}
-          job.filePath = filepath
-          job.fileName = path.basename(filepath)
+            try {
+              const sz = fs.statSync(filepath).size
+              if (sz < 1024) {
+                try { fs.unlinkSync(filepath) } catch {}
+                job.status = 'error'
+                job.finishedAt = Date.now()
+                job.error = 'Upstream returned an empty or incomplete file. Please try again.'
+                notify(job, { type: 'error', message: job.error })
+                return
+              }
+            } catch {}
+            job.filePath = filepath
+            job.fileName = path.basename(filepath)
 
-          const isVideo = formatId !== 'ba'
+            const isVideo = !audioOnly
 
-          const runDone = () => {
-            job.status = 'done'
-            job.percent = 100
-            notify(job, { type: 'done', fileName: job.fileName! })
-          }
-
-          // Instant mode: client handles re-encoding (pad, codec transcode)
-          // via WebCodecs. We still probe the codec so /api/progress can tell
-          // the client whether a WebCodecs re-encode is actually needed.
-          if (instantMode && isVideo) {
-            probeVideoCodec(job.filePath!).then((codec) => {
-              job.sourceCodec = codec
-              runDone()
-            })
-            return
-          }
-
-          const runPost = () => {
-            if (isVideo && !verticalPad) {
-              transcodeIfNotIosCompat(job, runDone)
-            } else {
-              runDone()
+            const runDone = () => {
+              if (job.cancelled) return
+              job.status = 'done'
+              job.percent = 100
+              job.finishedAt = Date.now()
+              notify(job, { type: 'done', fileName: job.fileName! })
             }
-          }
 
-          if (verticalPad && isVideo) {
-            convertToVertical(job, runPost)
-          } else {
-            runPost()
-          }
+            // Public mode defaults to device-side WebCodecs/WebGPU processing
+            // (zero server CPU transcoding). Always probe sourceCodec so the
+            // client knows whether an H.264/9:16 pass is needed.
+            if (!ENABLE_SERVER_TRANSCODE || (instantMode && isVideo)) {
+              if (isVideo) {
+                probeVideoCodec(job.filePath!).then((codec) => {
+                  job.sourceCodec = codec
+                  runDone()
+                })
+              } else {
+                runDone()
+              }
+              return
+            }
+
+            const runPost = () => {
+              if (isVideo && !verticalPad) {
+                transcodeIfNotIosCompat(job, runDone)
+              } else {
+                runDone()
+              }
+            }
+
+            if (verticalPad && isVideo) {
+              convertToVertical(job, runPost)
+            } else {
+              runPost()
+            }
+          },
+          onError: (message, traceback) => {
+            clearInterval(stallTimer)
+            if (job.stallTimer === stallTimer) job.stallTimer = undefined
+            if (job.cancelled) return
+            job.cancel = undefined
+            lastError = message
+            job.traceback = traceback
+            if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
+            console.error(`[downloads] job ${id} error (attempt ${attempt + 1}): ${message.slice(0, 300)}`)
+            if (!useFallbackFormat && /Requested format is not available/i.test(message)) {
+              console.log(`[ytdlp-pool] Format "${activeFormat}" stale, retrying with H.264-preferred fallback`)
+              job.speed = 'Format rotated, retrying...'
+              notify(job, { type: 'status', message: job.speed })
+              setTimeout(() => attemptDownload(attempt, true), 200)
+              return
+            }
+            if (attempt < MAX_RETRIES && isRetryable(message)) {
+              const nextAttempt = attempt + 1
+              console.log(`[ytdlp-pool] Retrying (${nextAttempt + 1}/${MAX_RETRIES + 1}): ${message.slice(0, 120)}`)
+              notify(job, { type: 'retry', attempt: nextAttempt + 1, maxRetries: MAX_RETRIES + 1 })
+              setTimeout(() => attemptDownload(nextAttempt), RETRY_DELAY_MS * (nextAttempt))
+            } else {
+              job.status = 'error'
+              job.finishedAt = Date.now()
+              job.error = sanitizePublicError(lastError || 'Download failed')
+              notify(job, { type: 'error', message: job.error })
+              cleanupJobFiles(id)
+            }
+          },
         },
-        onError: (message, traceback) => {
-          clearInterval(stallTimer)
-          if (job.cancelled) return
-          job.cancel = undefined
-          lastError = message
-          job.traceback = traceback
-          if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
-          console.error(`[downloads] job ${id} error (attempt ${attempt + 1}): ${message.slice(0, 300)}`)
-          // Stale formatId — immediately retry with the resilient
-          // H.264-preferred chain instead of using a retry slot.
-          if (!useFallbackFormat && /Requested format is not available/i.test(message)) {
-            console.log(`[ytdlp-pool] Format "${activeFormat}" stale, retrying with H.264-preferred fallback`)
-            job.speed = 'Format rotated, retrying...'
-            notify(job, { type: 'status', message: job.speed })
-            setTimeout(() => attemptDownload(attempt, true), 200)
-            return
-          }
-          if (attempt < MAX_RETRIES && isRetryable(message)) {
-            const nextAttempt = attempt + 1
-            console.log(`[ytdlp-pool] Retrying (${nextAttempt + 1}/${MAX_RETRIES + 1}): ${message.slice(0, 120)}`)
-            notify(job, { type: 'retry', attempt: nextAttempt + 1, maxRetries: MAX_RETRIES + 1 })
-            setTimeout(() => attemptDownload(nextAttempt), RETRY_DELAY_MS * (nextAttempt))
-          } else {
-            job.status = 'error'
-            job.error = sanitizePublicError(lastError || 'Download failed')
-            notify(job, { type: 'error', message: job.error })
-            // Immediately reclaim any partial fragments — don't wait for the
-            // sweeper.
-            cleanupJobFiles(id)
-          }
-        },
-      },
-    )
+      )
+    } catch (err) {
+      clearInterval(stallTimer)
+      if (job.stallTimer === stallTimer) job.stallTimer = undefined
+      downloads.delete(id)
+      throw err
+    }
     cancelFnLocal = cancelFn
     job.cancel = cancelFn
   }
@@ -1030,6 +1117,16 @@ export function cancelDownload(id: string) {
   const job = downloads.get(id)
   if (!job) return
   job.cancelled = true
+
+  // 0. Clear stall & delivery timers so cancelling a queued or finished job never leaks intervals (BUG-01)
+  if (job.stallTimer) {
+    clearInterval(job.stallTimer)
+    job.stallTimer = undefined
+  }
+  if (job.deleteTimer) {
+    clearTimeout(job.deleteTimer)
+    job.deleteTimer = undefined
+  }
 
   // 1a. Ask the ytdlp pool to drop/kill this job's worker, if any
   if (job.cancel) {
