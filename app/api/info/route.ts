@@ -9,6 +9,7 @@ import {
 } from '@/lib/security'
 import { clientIpFrom, infoLimiter } from '@/lib/rate-limit'
 import { checkTurnstileRequest } from '@/lib/turnstile'
+import { analytics } from '@/lib/analytics'
 
 export const dynamic = 'force-dynamic'
 
@@ -28,6 +29,11 @@ export async function GET(req: NextRequest) {
   const headers: Record<string, string> = {
     'Cache-Control': 'no-store',
     ...corsHeadersFor(origin, 'GET, OPTIONS'),
+  }
+
+  const maint = analytics.getMaintenance()
+  if (maint.enabled) {
+    return NextResponse.json({ error: maint.message }, { status: 503, headers })
   }
 
   const ip = clientIpFrom(req)
@@ -58,11 +64,14 @@ export async function GET(req: NextRequest) {
 
   try {
     const videos = await fetchVideoInfo(checkedUrl.url, 0, checkedReferer.referer)
+    analytics.recordEvent('info', { url: checkedUrl.url })
     return NextResponse.json({ videos }, { headers })
   } catch (err: any) {
     if (err instanceof QueueFullError) {
       return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
     }
-    return NextResponse.json({ error: sanitizePublicError(err) }, { status: 500, headers })
+    const cleanErr = sanitizePublicError(err)
+    analytics.recordEvent('error', { url: checkedUrl.url, errorReason: cleanErr })
+    return NextResponse.json({ error: cleanErr }, { status: 500, headers })
   }
 }

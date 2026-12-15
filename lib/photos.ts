@@ -8,6 +8,7 @@ import fs from 'fs'
 import os from 'os'
 import { sanitizePublicError } from './security'
 import { ipConcurrency } from './rate-limit'
+import { analytics } from './analytics'
 
 export class PhotoQueueFullError extends Error {
   readonly statusCode = 503
@@ -411,17 +412,21 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
         if (timedOut && job.files.length === 0) {
           job.status = 'error'
           job.error = 'Timed out fetching media. Try a single post link instead of a full profile.'
+          analytics.recordEvent('error', { url, errorReason: job.error })
         } else if ((code === 0 || timedOut) && job.files.length > 0) {
           job.status = 'done'
+          analytics.recordEvent('photo', { url })
           console.log(`[photos] job ${id} done — ${job.files.length} files`)
         } else if (code === 0 && job.files.length === 0) {
           job.status = 'error'
           job.error = 'No downloadable media found — post may be private or unsupported.'
+          analytics.recordEvent('error', { url, errorReason: job.error })
         } else {
           job.status = 'error'
           const errLine = stderr.split('\n').filter(l => l.toLowerCase().includes('error')).pop()
             || stderr.trim().split('\n').pop() || ''
           job.error = sanitizePublicError(errLine.trim() || `Photo download failed (code ${code})`)
+          analytics.recordEvent('error', { url, errorReason: job.error })
         }
       }
       ;(job.prep || Promise.resolve()).then(finish, finish)

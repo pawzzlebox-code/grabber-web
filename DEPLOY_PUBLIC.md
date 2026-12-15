@@ -114,6 +114,9 @@ TURNSTILE_SECRET_KEY=paste_your_secret_key_here
 NEXT_PUBLIC_TURNSTILE_SITE_KEY=paste_your_site_key_here
 TURNSTILE_SESSION_SECRET=paste_the_random_hex_from_openssl_here
 
+# Admin dashboard (/admin) — pick any strong password (8+ chars)
+ADMIN_SECRET=pick_a_strong_admin_password_here
+
 # Optional quiet footer links (leave blank if you don't want them yet)
 NEXT_PUBLIC_DESKTOP_URL=
 NEXT_PUBLIC_SUPPORT_URL=
@@ -166,6 +169,15 @@ curl -s http://127.0.0.1:3000/api/internal/health
 You should see `{"ok":true,"activeVideoJobs":0,...}`.
 
 Now open **https://downloadanyvideo.click** on your phone and test a YouTube link, an X link, and an Instagram post!
+
+Open **https://downloadanyvideo.click/admin** to log in with your `ADMIN_SECRET` and view live traffic, per-platform success rates, bug reports submitted by users, and the maintenance mode toggle.
+
+### Bonus: 1-Tap iPhone Share Sheet Shortcut
+Grabber supports `https://downloadanyvideo.click/?url=...`, so you (and your users!) can create a 3-block Apple Shortcut in 30 seconds:
+1. Open the iPhone **Shortcuts** app → tap **+** → enable **Show in Share Sheet** (accepts *URLs*).
+2. Add action **URL Encode** (input: *Shortcut Input*).
+3. Add action **Open URLs** → set URL to `https://downloadanyvideo.click/?url=` + *URL Encoded Text*.
+4. Share the iCloud Shortcut link in your X launch thread — tapping **Share → Grabber** on any X/Instagram/YouTube post opens Grabber and starts fetching automatically!
 
 ---
 

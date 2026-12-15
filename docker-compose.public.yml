@@ -39,6 +39,7 @@ services:
       - .env.public
     environment:
       BGUTIL_POT_BASE_URL: http://bgutil-pot:4416
+      DATA_DIR: /data
     ports:
       # Loopback-only host bind so /api/internal/health is reachable locally
       # by cron scripts but never directly from the public internet.
@@ -50,6 +51,9 @@ services:
     # Dedicated ephemeral temp storage (wiped cleanly on container recreate)
     tmpfs:
       - /tmp:size=3G,mode=1777
+    volumes:
+      # Persistent store for /admin analytics & bug reports (survives rebuilds)
+      - grabber_data:/data
     networks:
       - internal
 
@@ -79,3 +83,4 @@ networks:
 volumes:
   caddy_data:
   caddy_config:
+  grabber_data:

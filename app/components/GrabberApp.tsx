@@ -3,13 +3,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   ClipboardPaste, Download, Loader, AlertCircle,
-  X, Settings, RefreshCw
+  X, Settings, RefreshCw, Bug, Share
 } from 'lucide-react'
 import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
 import { runWorker } from '@/lib/webcodecs-client'
 import UploadPanel from './UploadPanel'
 import PhotoCard, { type PhotoCardJob, type PhotoFile, type PhotoItem } from './PhotoCard'
 import TurnstileGate from './TurnstileGate'
+import BugReportModal from './BugReportModal'
 import { ensureTurnstileSession, resetTurnstileSession } from '@/lib/turnstile-client'
 import { noiseTile } from '@/lib/scan-noise'
 
@@ -466,6 +467,9 @@ export default function GrabberApp() {
   const [downloads, setDownloads] = useState<DownloadJob[]>([])
   const [settings, setSettings] = useState(defaultSettings)
   const [showSettings, setShowSettings] = useState(false)
+  const [bugModal, setBugModal] = useState<{ url?: string; error?: string } | null>(null)
+  const [showIosInstallTip, setShowIosInstallTip] = useState(false)
+  const urlParamHandled = useRef(false)
   const [selectedFormats, setSelectedFormats] = useState<Record<string, string>>({})
   const lastClipboard = useRef('')
   const autoTriggered = useRef(false)
@@ -568,6 +572,25 @@ export default function GrabberApp() {
   useEffect(() => {
     saveSettings(settings)
   }, [settings])
+
+  // Show one gentle "Add to Home Screen" tip on iOS Safari (outside standalone PWA)
+  // after the user finishes their first download, unless they dismissed it.
+  const maybeShowIosInstallTip = useCallback(() => {
+    if (typeof window === 'undefined' || !isIOS()) return
+    const standalone =
+      Boolean((navigator as any).standalone) ||
+      window.matchMedia?.('(display-mode: standalone)').matches
+    if (standalone) return
+    try {
+      if (localStorage.getItem('grabber-a2hs-dismissed') === '1') return
+    } catch {}
+    setShowIosInstallTip(true)
+  }, [])
+
+  const dismissIosInstallTip = () => {
+    setShowIosInstallTip(false)
+    try { localStorage.setItem('grabber-a2hs-dismissed', '1') } catch {}
+  }
 
   // Clipboard auto-detection
   useEffect(() => {
@@ -787,6 +810,7 @@ export default function GrabberApp() {
     })
     setPhotoJobs(prev => prev.map(j => j.id === id ? { ...j, ready: true } : j))
     haptic([15, 40, 15])
+    maybeShowIosInstallTip()
     delete photoAbort.current[id]
   }
 
@@ -1029,6 +1053,7 @@ export default function GrabberApp() {
           if (state.status === 'done' || state.status === 'error') {
             stopped = true
             haptic(state.status === 'done' ? [15, 40, 15] : [60, 40, 60])
+            if (state.status === 'done') maybeShowIosInstallTip()
             return
           }
         } catch {}
@@ -1086,6 +1111,7 @@ export default function GrabberApp() {
     }
 
     haptic([15, 40, 15])
+    maybeShowIosInstallTip()
     const name = `${(video.title || 'video').slice(0, 80)}.mp4`
     setDownloads(prev => prev.map(d => d.id !== id ? d : {
       ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
@@ -1335,6 +1361,24 @@ export default function GrabberApp() {
   }
 
   const inputRef = useRef<HTMLInputElement>(null)
+
+  // Support `/?url=...` (or `/?u=...`) so a 1-tap iPhone Share Sheet Shortcut
+  // can hand any X/IG/YouTube link directly to Grabber and auto-fetch it.
+  useEffect(() => {
+    if (urlParamHandled.current || typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const incoming = (params.get('url') || params.get('u') || '').trim()
+    if (!incoming) return
+    urlParamHandled.current = true
+    setUrl(incoming)
+    try {
+      const clean = new URL(window.location.href)
+      clean.searchParams.delete('url')
+      clean.searchParams.delete('u')
+      window.history.replaceState({}, '', clean.pathname + clean.search + clean.hash)
+    } catch {}
+    fetchInfo(incoming)
+  }, [fetchInfo])
 
   const handleReload = async () => {
     // Clear everything first
@@ -1589,7 +1633,30 @@ export default function GrabberApp() {
           <div className="panel flex items-center gap-2 px-4 py-3 text-sm font-semibold text-danger animate-fade-in">
             <AlertCircle size={16} className="flex-shrink-0" />
             <span className="flex-1">{error}</span>
+            <button
+              onClick={() => setBugModal({ url: url.trim() || undefined, error })}
+              className="raised px-2 py-1 text-[10px] font-bold text-text-primary flex items-center gap-1 flex-shrink-0"
+              title="Report this error"
+            >
+              <Bug size={11} /> Report
+            </button>
             <button onClick={() => setError('')} className="h-8 w-8 grid place-items-center rounded-md text-danger/60 hover:text-danger hover:bg-danger/10 transition-colors" title="Dismiss">
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {/* Gentle iOS Home Screen install tip (shown once after first completed download) */}
+        {showIosInstallTip && (
+          <div className="panel flex items-start gap-2.5 px-3.5 py-2.5 text-xs animate-fade-in">
+            <Share size={15} className="text-accent flex-shrink-0 mt-0.5" />
+            <div className="flex-1 space-y-0.5">
+              <p className="font-semibold text-text-primary">Use Grabber like an iPhone app</p>
+              <p className="text-text-muted">
+                Tap Safari&apos;s <span className="font-semibold text-text-primary">Share</span> button → <span className="font-semibold text-text-primary">Add to Home Screen</span> for 1-tap access.
+              </p>
+            </div>
+            <button onClick={dismissIosInstallTip} className="text-text-muted hover:text-text-primary p-1" aria-label="Dismiss tip">
               <X size={14} />
             </button>
           </div>
@@ -1886,7 +1953,17 @@ export default function GrabberApp() {
                     )}
 
                     {dl.status === 'error' && dl.error && (
-                      <p className="mt-1 text-xs text-danger">{dl.error}</p>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <p className="text-xs text-danger">{dl.error}</p>
+                        {dl.error !== 'Cancelled' && (
+                          <button
+                            onClick={() => setBugModal({ url: dl.url, error: dl.error })}
+                            className="raised px-2 py-0.5 text-[10px] font-bold text-text-primary flex items-center gap-1 flex-shrink-0"
+                          >
+                            <Bug size={10} /> Report
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -1977,8 +2054,14 @@ export default function GrabberApp() {
       {/* Quiet, non-corporate footer */}
       <footer className="w-full px-3 pb-3 pt-1">
         <div className="toolbar flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[10px] text-text-muted">
-          <span>No ads, no trackers · Ephemeral temp storage</span>
+          <span>No ads, no trackers · Ephemeral storage</span>
           <div className="flex items-center gap-3 font-semibold uppercase tracking-wider">
+            <button
+              onClick={() => setBugModal({ url: url.trim() || undefined, error: error || undefined })}
+              className="text-text-primary hover:text-accent transition-colors inline-flex items-center gap-1"
+            >
+              <Bug size={11} /> Report bug
+            </button>
             {DESKTOP_URL && (
               <a href={DESKTOP_URL} target="_blank" rel="noopener noreferrer" className="text-text-primary hover:text-accent transition-colors">
                 Desktop App
@@ -1997,6 +2080,15 @@ export default function GrabberApp() {
           </div>
         </div>
       </footer>
+
+      {bugModal && (
+        <BugReportModal
+          initialUrl={bugModal.url}
+          initialError={bugModal.error}
+          webCodecsSupported={webCodecsSupported}
+          onClose={() => setBugModal(null)}
+        />
+      )}
       </div>
 
     </div>

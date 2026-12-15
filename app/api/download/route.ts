@@ -11,6 +11,7 @@ import {
 } from '@/lib/security'
 import { clientIpFrom, downloadLimiter, ipConcurrency } from '@/lib/rate-limit'
 import { checkTurnstileRequest } from '@/lib/turnstile'
+import { analytics } from '@/lib/analytics'
 
 export const dynamic = 'force-dynamic'
 
@@ -30,6 +31,11 @@ export async function POST(req: NextRequest) {
   const headers: Record<string, string> = {
     'Cache-Control': 'no-store',
     ...corsHeadersFor(origin, 'POST, OPTIONS'),
+  }
+
+  const maint = analytics.getMaintenance()
+  if (maint.enabled) {
+    return NextResponse.json({ error: maint.message }, { status: 503, headers })
   }
 
   const ip = clientIpFrom(req)

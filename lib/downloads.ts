@@ -7,6 +7,7 @@ import { sanitizePublicError } from './security'
 import { BoundedCache } from './cache'
 import { canonicalizeCacheUrl } from './url-canonical'
 import { ipConcurrency, pickFallbackProxy, redactProxyUrl } from './rate-limit'
+import { analytics } from './analytics'
 
 // Upstream failures that indicate our direct/IPv6 egress was rate-limited or
 // blocked — worth retrying once through FALLBACK_PROXY_URLS when configured.
@@ -462,6 +463,10 @@ function isChannelOrPlaylist(url: string): boolean {
 // Bounded LRU metadata cache (fixes BUG-05 unbounded memory leak).
 const INFO_CACHE_TTL_MS = 5 * 60 * 1000
 const infoCache = new BoundedCache<VideoInfo[]>(500, INFO_CACHE_TTL_MS)
+
+export function clearInfoCache(): void {
+  infoCache.clear()
+}
 
 function buildVideoInfo(json: any, twitter: boolean, fallbackUrl: string, index?: number): VideoInfo {
   // Prefer the handle (uploader_id) over the display name — it's what users
@@ -1040,6 +1045,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
               job.status = 'done'
               job.percent = 100
               job.finishedAt = Date.now()
+              analytics.recordEvent('download', { url })
               notify(job, { type: 'done', fileName: job.fileName! })
             }
 
@@ -1108,6 +1114,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
               job.finishedAt = Date.now()
               job.error = sanitizePublicError(lastError || 'Download failed')
               ipConcurrency.release(id)
+              analytics.recordEvent('error', { url, errorReason: job.error })
               notify(job, { type: 'error', message: job.error })
               cleanupJobFiles(id)
             }
