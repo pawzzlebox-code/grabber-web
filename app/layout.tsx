@@ -2,8 +2,8 @@ import type { Metadata, Viewport } from 'next'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: 'Grabber — Download Videos',
-  description: 'Paste a URL, download any video. Works on iPhone.',
+  title: 'Grabber — Free, Ad-Free Video & Photo Downloader',
+  description: 'Download videos, audio, and photo carousels from YouTube, Instagram, X, TikTok, and 1800+ sites. No ads, no accounts, processed privately in your browser.',
   manifest: '/manifest.json',
 }
 

@@ -1,19 +1,12 @@
 'use client'
 
-// Upload & Process — run a video already on the device through the same
-// pipeline the downloader uses (9:16 pad, burned captions, H.264 remux).
-//
-// Everything except transcription happens in the browser via WebCodecs, so the
-// video never uploads. That matters a lot here: the server sits in New York
-// and the link to it tops out around 0.5 MB/s, whereas local processing runs
-// at device speed no matter how big the file is. Only when captions are
-// requested does anything leave the machine, and then it's just the extracted
-// audio track (~1 MB/min), not the video.
+// Upload & Process — run a video already on the device through the in-browser
+// WebCodecs pipeline (9:16 pad, burned .srt captions, H.264 remux).
+// Everything runs 100% locally in the browser — the video never leaves the device.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Upload, Loader, AlertCircle, X, Download } from 'lucide-react'
 import { runWorker } from '@/lib/webcodecs-client'
-import { extractAudioTrack } from '@/lib/extract-audio'
 import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
 
 // Above this the tab risks an out-of-memory crash: processing holds the source
@@ -56,9 +49,8 @@ export default function UploadPanel() {
     isWebCodecsSupported().then(setSupported).catch(() => setSupported(false))
   }, [])
 
-  // Nothing selected means nothing to do — the worker always outputs H.264, so
-  // "convert" alone is a valid (transcode-only) job.
-  const canProcess = !!file && (padTo9x16 || burnSubtitles || toH264) && !busy
+  // Require an .srt file when Burn subtitles is toggled on (100% local — no server transcription).
+  const canProcess = !!file && (padTo9x16 || toH264 || (burnSubtitles && !!srtText)) && (!burnSubtitles || !!srtText) && !busy
 
   const reset = useCallback(() => {
     cancelRef.current?.()
@@ -100,21 +92,9 @@ export default function UploadPanel() {
     setBusy(true); setError(''); setResult(null); setPercent(0)
 
     try {
-      let srt = srtText
-
-      // No SRT supplied → extract the audio locally and have the server
-      // transcribe just that.
+      const srt = burnSubtitles ? srtText : ''
       if (burnSubtitles && !srt) {
-        setStage('Extracting audio…')
-        const audio = await extractAudioTrack(file)
-        setStage(`Transcribing ${formatSize(audio.blob.size)} of audio…`)
-        const form = new FormData()
-        form.append('audio', new File([audio.blob], audio.fileName, { type: audio.blob.type }))
-        const res = await fetch('/api/transcribe', { method: 'POST', body: form })
-        const data = await res.json().catch(() => ({} as any))
-        if (!res.ok) throw new Error(data?.error || `Transcription failed (${res.status}).`)
-        srt = data.srt || ''
-        if (!srt) throw new Error('No captions were produced for this video.')
+        throw new Error('Choose an .srt subtitle file to burn captions.')
       }
 
       setStage('Starting encoder…')
@@ -193,7 +173,7 @@ export default function UploadPanel() {
         >
           <Upload size={26} className="text-white" />
           <p className="text-xs text-white uppercase tracking-wider">Drop a video here</p>
-          <p className="text-[10px] text-[#8b93a5]">or tap to choose a file</p>
+          <p className="text-[10px] text-[#8b93a5]">100% local in your browser — never uploaded</p>
         </div>
       ) : (
         <div className="text-xs text-text-primary break-all">
@@ -225,9 +205,9 @@ export default function UploadPanel() {
 
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <div>
-                <p className="text-sm font-medium text-text-primary">Burn English subtitles</p>
+                <p className="text-sm font-medium text-text-primary">Burn subtitles (.srt)</p>
                 <p className="text-xs text-text-muted">
-                  {srtName ? `Using ${srtName}` : 'Auto-transcribes the audio, then burns it in'}
+                  {srtName ? `Using ${srtName}` : 'Choose a local .srt file to burn into the video'}
                 </p>
               </div>
               <span className="relative inline-flex">
@@ -251,9 +231,9 @@ export default function UploadPanel() {
               <button
                 onClick={() => srtInputRef.current?.click()}
                 disabled={busy}
-                className="text-[10px] uppercase tracking-wider text-text-secondary hover:text-text-primary transition-colors"
+                className="raised px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-text-primary transition-colors"
               >
-                {srtName ? 'Use a different .srt' : 'Or use my own .srt file'}
+                {srtName ? 'Choose a different .srt' : 'Choose .srt file'}
               </button>
             )}
             <input

@@ -3,13 +3,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   ClipboardPaste, Download, Loader, AlertCircle,
-  X, Settings, ChevronDown, Trash2, RefreshCw, Images
+  X, Settings, RefreshCw
 } from 'lucide-react'
 import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
 import { runWorker } from '@/lib/webcodecs-client'
 import UploadPanel from './UploadPanel'
-import GallerySheet from './GallerySheet'
 import PhotoCard, { type PhotoCardJob, type PhotoFile, type PhotoItem } from './PhotoCard'
+import TurnstileGate from './TurnstileGate'
+import { ensureTurnstileSession, resetTurnstileSession } from '@/lib/turnstile-client'
 import { noiseTile } from '@/lib/scan-noise'
 
 interface VideoInfo {
@@ -53,13 +54,10 @@ interface DownloadJob {
   xferShare?: number
 }
 
-// Persist settings in localStorage
-// User-visible defaults. instantMode + useMyDesktop are gone — both are
-// auto-selected at runtime: desktop wins if its tunnel is registered AND
-// the user has a desktopKey saved; else WebCodecs if the browser supports
-// it; else server-side. desktopKey moves to "Advanced" since most users
-// won't configure it, and direct download joins it there.
-const defaultSettings = { autoDetect: true, autoBest: true, verticalPad: false, burnSubtitles: false, directDownload: false, desktopKey: '', skipDesktop: false }
+// Persist public user preferences in localStorage.
+// autoDetect defaults to false so first-time visitors are never hit with an
+// unsolicited clipboard permission prompt (BUG-15).
+const defaultSettings = { autoDetect: false, autoBest: true, verticalPad: false }
 
 // Above this size we never buffer the file into a JS Blob (for navigator.share
 // / WebCodecs). Holding a few hundred MB in a tab OOM-crashes the renderer —
@@ -72,14 +70,19 @@ function loadSettings() {
   if (typeof window === 'undefined') return defaultSettings
   try {
     const s = localStorage.getItem('grabber-settings')
-    // A photoMode key saved by older builds is dropped: photo posts now route
-    // to gallery-dl on their own (fetchInfo).
     if (!s) return defaultSettings
     const saved = JSON.parse(s)
-    delete saved.photoMode
-    return { ...defaultSettings, ...saved }
+    return {
+      autoDetect: typeof saved.autoDetect === 'boolean' ? saved.autoDetect : defaultSettings.autoDetect,
+      autoBest: typeof saved.autoBest === 'boolean' ? saved.autoBest : defaultSettings.autoBest,
+      verticalPad: typeof saved.verticalPad === 'boolean' ? saved.verticalPad : defaultSettings.verticalPad,
+    }
   } catch { return defaultSettings }
 }
+
+const SUPPORT_URL = (process.env.NEXT_PUBLIC_SUPPORT_URL || '').trim()
+const DESKTOP_URL = (process.env.NEXT_PUBLIC_DESKTOP_URL || '').trim()
+const DMCA_EMAIL = (process.env.NEXT_PUBLIC_DMCA_EMAIL || '').trim()
 
 function saveSettings(s: typeof defaultSettings) {
   if (typeof window !== 'undefined') localStorage.setItem('grabber-settings', JSON.stringify(s))
@@ -463,7 +466,6 @@ export default function GrabberApp() {
   const [downloads, setDownloads] = useState<DownloadJob[]>([])
   const [settings, setSettings] = useState(defaultSettings)
   const [showSettings, setShowSettings] = useState(false)
-  const [showGallery, setShowGallery] = useState(false)
   const [selectedFormats, setSelectedFormats] = useState<Record<string, string>>({})
   const lastClipboard = useRef('')
   const autoTriggered = useRef(false)
@@ -472,7 +474,7 @@ export default function GrabberApp() {
   // Live transfer speed shown during the "Preparing" phase (phone pulling the
   // finished file from the server), keyed by download id, e.g. "10.2 MB/s".
   const [saveSpeed, setSaveSpeed] = useState<Record<string, string>>({})
-  // ETA for that same transfer, e.g. "2:41" — the long part of a no-desktop job.
+  // ETA for that same transfer, e.g. "2:41"
   const [saveEta, setSaveEta] = useState<Record<string, string>>({})
   const fileCache = useRef<Record<string, File>>({})
   // iOS Safari leaks navigator.share state across calls — once a share throws
@@ -482,26 +484,8 @@ export default function GrabberApp() {
   const shareInFlight = useRef(false)
   const shareStateBroken = useRef(false)
   const [fileReady, setFileReady] = useState<Record<string, boolean>>({})
-  const [debugLogs, setDebugLogs] = useState<string[]>([])
-  const [showDebug, setShowDebug] = useState(false)
   const [webCodecsSupported, setWebCodecsSupported] = useState(false)
-  // The probe is async. If Fetch fires before it resolves, we'd send
-  // instantMode=false to the server (making it do the pad) and THEN the
-  // client would try to pad the already-padded video. We gate Fetch on
-  // this promise to avoid that race.
   const webCodecsProbe = useRef<Promise<boolean> | null>(null)
-  // When Use-My-Desktop is on and a tunnel URL is registered on the droplet,
-  // all /api/download /api/progress/:id /api/file/:id /api/cancel/:id calls
-  // are routed to the tunnel instead of the droplet. The desktop's local HTTP
-  // server exposes the same endpoints, so no other code needs to change.
-  const [desktopTunnelUrl, setDesktopTunnelUrl] = useState<string | null>(null)
-  // Once the user agrees to "process on this device" because the desktop
-  // wasn't reachable, don't bug them again until the page reloads.
-  const [acceptedFallback, setAcceptedFallback] = useState(false)
-  // Resolver pattern: when ensureProcessingPath finds desktop missing, it
-  // pops this modal and awaits the user's choice via the resolve callback.
-  const [fallbackModal, setFallbackModal] = useState<{ resolve: (ok: boolean) => void } | null>(null)
-  const [showAdvanced, setShowAdvanced] = useState(false)
   const [instantProgress, setInstantProgress] = useState<Record<string, { pct: number; stage: string }>>({})
   // Tracks in-flight download IDs that can be cancelled. Holds AbortControllers + worker handles.
   const cancelHandles = useRef<Record<string, {
@@ -535,112 +519,16 @@ export default function GrabberApp() {
   // Abort handles for a job's pulls and its current re-encode.
   const photoAbort = useRef<Record<string, { ac: AbortController; worker?: { cancel: () => void } }>>({})
 
-  // Server disk usage (shown in Settings). grabberBytes = the clearable part
-  // (downloads + photos temp dirs); the rest is OS/swap and can't be touched.
-  const [diskInfo, setDiskInfo] = useState<{ freeBytes: number; totalBytes: number; grabberBytes: number } | null>(null)
-  const [clearingDisk, setClearingDisk] = useState(false)
-  const fetchDiskInfo = useCallback(async () => {
-    try {
-      const r = await fetch('/api/disk', { cache: 'no-store' })
-      const d = await r.json()
-      if (d.available) setDiskInfo({ freeBytes: d.freeBytes, totalBytes: d.totalBytes, grabberBytes: d.grabberBytes })
-    } catch {}
-  }, [])
-  const clearDisk = async () => {
-    setClearingDisk(true)
-    try {
-      const r = await fetch('/api/disk/clear', { method: 'POST', cache: 'no-store' })
-      const d = await r.json()
-      if (d.available) setDiskInfo({ freeBytes: d.freeBytes, totalBytes: d.totalBytes, grabberBytes: d.grabberBytes })
-    } catch {} finally { setClearingDisk(false) }
-  }
-
   useEffect(() => {
     webCodecsProbe.current = isWebCodecsSupported().catch(() => false)
     webCodecsProbe.current.then(setWebCodecsSupported)
   }, [])
 
-  // Always poll for a registered desktop tunnel — auto-route to it whenever
-  // available + the user has the cookie key configured. No toggle needed.
-  // Cloudflared boots ~10s after Share-with-iPhone is enabled, and its URL
-  // rotates on every desktop restart, so refresh every 20s + on focus.
-  //
-  // A registered desktop is only used once this phone has actually reached
-  // it. Registration says the PC is up; it says nothing about this phone —
-  // Tailscale off, or a DNS app that can't resolve the tailnet name — and
-  // routing to an unreachable PC turned every request into "Load failed".
-  // Unreachable is treated like unregistered, so everything falls back to
-  // the server (and the existing "desktop unavailable" prompt) on its own.
-  useEffect(() => {
-    let cancelled = false
-    const reachable = async (base: string) => {
-      const ac = new AbortController()
-      const t = setTimeout(() => ac.abort(), 4000)
-      try {
-        // Any HTTP answer counts — /ping without the key is a 401, which still
-        // proves the route. No custom headers, so no CORS preflight.
-        await fetch(`${base}/ping`, { cache: 'no-store', signal: ac.signal })
-        return true
-      } catch {
-        return false
-      } finally {
-        clearTimeout(t)
-      }
-    }
-    const fetchUrl = async () => {
-      try {
-        const res = await fetch('/api/desktop', { cache: 'no-store' })
-        const data = await res.json()
-        const url: string | null = data.tunnelUrl || null
-        const ok = !!url && await reachable(url)
-        if (!cancelled) setDesktopTunnelUrl(ok ? url : null)
-      } catch {
-        if (!cancelled) setDesktopTunnelUrl(null)
-      }
-    }
-    fetchUrl()
-    const interval = setInterval(fetchUrl, 20_000)
-    const onFocus = () => fetchUrl()
-    window.addEventListener('focus', onFocus)
-    return () => {
-      cancelled = true
-      clearInterval(interval)
-      window.removeEventListener('focus', onFocus)
-    }
-  }, [])
-
-  // All API calls route through this. Returns the desktop tunnel URL when
-  // both a tunnel is registered AND the user has saved a desktop key (the
-  // implicit "I want to use my desktop" signal). Otherwise '' = same-origin.
-  // skipDesktop forces the same-origin path even when the desktop is up — a
-  // per-session escape hatch for "just download it on my phone, don't bounce
-  // through the PC."
-  const apiBase = () =>
-    (!settings.skipDesktop && desktopTunnelUrl && settings.desktopKey)
-      ? desktopTunnelUrl
-      : ''
-
-  // Desktop endpoints require the cookie key for auth; droplet doesn't care.
-  const apiHeaders = (json: boolean): Record<string, string> => {
+  const requestHeaders = (json: boolean, turnstileToken?: string | null): Record<string, string> => {
     const h: Record<string, string> = {}
     if (json) h['Content-Type'] = 'application/json'
-    if (!settings.skipDesktop && desktopTunnelUrl && settings.desktopKey) {
-      h['x-cookie-key'] = settings.desktopKey
-    }
+    if (turnstileToken) h['x-turnstile-token'] = turnstileToken
     return h
-  }
-
-  // Before any download, decide where it'll be processed. If the user has
-  // a desktopKey saved (implying "I want my desktop") but the tunnel isn't
-  // up, prompt them once per session: continue on-device, or cancel.
-  const ensureProcessingPath = async (): Promise<boolean> => {
-    if (settings.skipDesktop) return true // user explicitly opted out for this session
-    const wantsDesktop = !!settings.desktopKey
-    const desktopUp = !!desktopTunnelUrl
-    if (!wantsDesktop) return true       // user never configured desktop, no expectation
-    if (desktopUp) return true           // happy path
-    if (acceptedFallback) return true    // already chose on-device this session
-    return new Promise<boolean>((resolve) => setFallbackModal({ resolve }))
   }
 
   useEffect(() => {
@@ -661,11 +549,6 @@ export default function GrabberApp() {
   useEffect(() => {
     setSettings(loadSettings())
   }, [])
-
-  // Refresh server disk usage whenever the Settings panel is opened.
-  useEffect(() => {
-    if (showSettings) fetchDiskInfo()
-  }, [showSettings, fetchDiskInfo])
 
   // While the settings sheet is open: lock the page behind it (otherwise
   // scrolling the sheet also scrolls the homepage) and close on Escape.
@@ -812,7 +695,7 @@ export default function GrabberApp() {
     const cache: (File | undefined)[] = []
     photoCache.current[id] = cache
     photoUrls.current[id] = {}
-    const log = (msg: string) => setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] photos: ${msg}`])
+    const log = (_msg: string) => {}
     const setItem = (i: number, v: PhotoItem) =>
       setPhotoItems(prev => ({ ...prev, [id]: { ...(prev[id] || {}), [i]: v } }))
     const aborted = () => ctl.ac.signal.aborted
@@ -924,28 +807,27 @@ export default function GrabberApp() {
     setPhotoUnticked(prev => { const n = { ...prev }; delete n[id]; return n })
   }
 
-  // Start a gallery-dl job on the droplet. Skips metadata + format picking
-  // entirely — submits the URL, polls the job, and pulls files as they land.
+  // Start a gallery-dl job on the server.
   const startPhotoJob = useCallback(async (rawUrl: string) => {
     const u = rawUrl.trim()
     if (!u) return
     setError('')
-    const log = (msg: string) => setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] ${msg}`])
-    log(`photos: starting ${u}`)
     try {
+      const turnstileToken = await ensureTurnstileSession()
       const res = await fetch('/api/photos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: requestHeaders(true, turnstileToken),
+        credentials: 'same-origin',
         body: JSON.stringify({ url: u }),
       })
+      if (res.status === 403) resetTurnstileSession()
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error || 'failed')
+      if (!res.ok) throw new Error(data.error || 'Failed to start photo download')
       const newJob: PhotoJob = { id: data.id, url: u, status: 'downloading', files: [], startedAt: Date.now() }
       photoServer.current[data.id] = { status: 'downloading', files: [] }
       setPhotoJobs(prev => [newJob, ...prev])
 
-      // Poll every 1s until the server is done. 'done' arrives only after
-      // every file has been probed, so each video's codec is known by then.
+      // Poll every 1s until the server is done.
       const poll = async () => {
         try {
           const r = await fetch(`/api/photos/${data.id}`, { cache: 'no-store' })
@@ -970,19 +852,14 @@ export default function GrabberApp() {
       await poll()
       pumpPhotoJob(data.id, u)
     } catch (err: any) {
-      log(`photos: error — ${err.message}`)
-      setError(err.message || 'Failed to start photo job')
+      setError(err.message || 'Failed to start photo download')
     }
-    // pumpPhotoJob only touches refs and state setters, so the first render's
-    // copy is as good as any later one.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const fetchInfo = useCallback(async (videoUrl: string) => {
     if (!videoUrl.trim()) return
-    // Instagram post links (/p/) are photos or carousels far more often than
-    // not, and gallery-dl takes every item, videos included. Reels stay on
-    // yt-dlp. Direct image links go the same way.
+    // Instagram post links (/p/) and direct image links go to gallery-dl.
     if (isInstagramPostUrl(videoUrl.trim()) || isImageLink(videoUrl.trim())) {
       startPhotoJob(videoUrl)
       return
@@ -994,42 +871,27 @@ export default function GrabberApp() {
     setSelectedFormats({})
     autoTriggered.current = false
 
-    const log = (msg: string) => setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] ${msg}`])
-    const target = apiBase() || 'droplet'
     const trimmedUrl = videoUrl.trim()
-    log(`fetchInfo: ${trimmedUrl} → ${target}`)
-
-    // Abort if the server hasn't responded in 45s. The droplet's yt-dlp side
-    // has a 30s timeout, so 45s leaves room for network jitter without leaving
-    // the user staring at a spinner forever on a region-blocked URL.
     const ac = new AbortController()
     const timeoutId = setTimeout(() => ac.abort(), 45_000)
 
     try {
+      const turnstileToken = await ensureTurnstileSession()
       const refQ = referer.trim() ? `&referer=${encodeURIComponent(referer.trim())}` : ''
       const path = `/api/info?url=${encodeURIComponent(trimmedUrl)}${refQ}`
-      let res: Response
-      try {
-        res = await fetch(`${apiBase()}${path}`, { headers: apiHeaders(false), signal: ac.signal })
-      } catch (netErr: any) {
-        // The PC stopped answering since the last reachability check: drop
-        // it for now (the next poll re-checks) and ask the server instead.
-        if (!apiBase() || netErr?.name === 'AbortError') throw netErr
-        log(`fetchInfo: desktop unreachable (${netErr?.message || netErr}) — using the server`)
-        setDesktopTunnelUrl(null)
-        res = await fetch(path, { signal: ac.signal })
-      }
-      log(`fetchInfo: HTTP ${res.status}`)
+      const res = await fetch(path, {
+        headers: requestHeaders(false, turnstileToken),
+        credentials: 'same-origin',
+        signal: ac.signal,
+      })
+      if (res.status === 403) resetTurnstileSession()
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to fetch')
       const vids: VideoInfo[] = data.videos || (data.id ? [data] : [])
       if (vids.length === 0) {
-        log('fetchInfo: server returned 0 videos — likely region-blocked or extractor failed')
-        throw new Error('No videos returned (region-blocked, private, or extractor failed)')
+        throw new Error('No downloadable videos found at this link.')
       }
-      log(`fetchInfo: ${vids.length} video(s) returned`)
       setVideos(vids)
-      // Set default format for each video
       const defaults: Record<string, string> = {}
       for (const v of vids) {
         defaults[v.id] = v.formats[0]?.formatId || 'b'
@@ -1037,56 +899,22 @@ export default function GrabberApp() {
       setSelectedFormats(defaults)
     } catch (err: any) {
       const msg = err?.name === 'AbortError'
-        ? 'Timed out after 45s — server probably stuck on this URL'
+        ? 'Timed out waiting for the site to respond. Please try again.'
         : err.message || 'Failed to fetch video info'
-      // yt-dlp saying there's simply no video here (a photo tweet, an image
-      // post, an album on a site it doesn't know) hands the link to
-      // gallery-dl. Only those exact wordings: a region block or a private
-      // post should still read as that.
       if (err?.name !== 'AbortError' && NO_VIDEO_HERE.test(msg)) {
-        log(`fetchInfo: no video in this post — trying gallery-dl`)
         startPhotoJob(trimmedUrl)
         return
       }
-      log(`fetchInfo: error — ${msg}`)
       setError(msg)
     } finally {
       clearTimeout(timeoutId)
       setLoading(false)
     }
-    // Deps: apiBase/apiHeaders close over desktopTunnelUrl + desktopKey;
-    // startPhotoJob is stable (empty deps).
-  }, [desktopTunnelUrl, settings.desktopKey, startPhotoJob])
+  }, [referer, startPhotoJob])
 
   const handleDownload = async (video: VideoInfo, formatId: string, formatLabel: string, opts: { noDirect?: boolean } = {}) => {
-    haptic(10) // light tap on download start (Android/desktop; no-op on iOS)
-    // Direct download mode: browser fetches from source URL
-    if (settings.directDownload) {
-      try {
-        const r = await fetch(`${apiBase()}/api/geturl`, {
-          method: 'POST',
-          headers: apiHeaders(true),
-          body: JSON.stringify({ url: video.url, formatId }),
-        })
-        const data = await r.json()
-        if (!r.ok) throw new Error(data.error || 'Failed')
-        const a = document.createElement('a')
-        a.href = data.url
-        a.download = `${video.title}.mp4`.replace(/[^\w.\-]/g, '_')
-        a.target = '_blank'
-        document.body.appendChild(a)
-        a.click()
-        document.body.removeChild(a)
-        return
-      } catch (err: any) {
-        setError(err.message || 'Direct download failed')
-        return
-      }
-    }
+    haptic(10)
 
-    // From here on a download card will replace this video's result card, so
-    // hide the card now — before the awaits below, or auto-best would flash it.
-    // Every way out that doesn't start a job puts it back for a retry.
     setQueuedVideoIds(prev => new Set(prev).add(video.id))
     const unqueue = () => setQueuedVideoIds(prev => {
       const next = new Set(prev)
@@ -1094,74 +922,26 @@ export default function GrabberApp() {
       return next
     })
 
-    // X without the desktop: the phone fetches the file from X's CDN itself
-    // (see startDirectDownload). Not with subtitle burning — that needs the
-    // server's Whisper transcript. Decided here so the server disk check below
-    // doesn't block a download the server will never hold.
     const pick = video.formats.find(f => f.formatId === formatId)
-    const tryDirect = !apiBase() && !!pick?.directUrl && !settings.burnSubtitles && !opts.noDirect
+    const tryDirect = !!pick?.directUrl && !opts.noDirect
 
-    // Pre-flight disk check — only for droplet-hosted downloads (the desktop
-    // path uses the user's PC disk, which has ample room). Best-effort: many
-    // YouTube formats report no filesize, in which case we skip the check and
-    // rely on the server's floor. ×1.3 accounts for muxing/remux overhead.
-    if (!apiBase() && !tryDirect) {
-      const fmt = video.formats.find(f => f.formatId === formatId)
-      const estBytes = fmt?.filesize ? fmt.filesize * 1.3 : 0
-      if (estBytes > 0) {
-        let free = diskInfo?.freeBytes
-        if (free === undefined) {
-          try {
-            const r = await fetch('/api/disk', { cache: 'no-store' })
-            const d = await r.json()
-            if (d.available) { free = d.freeBytes; setDiskInfo({ freeBytes: d.freeBytes, totalBytes: d.totalBytes, grabberBytes: d.grabberBytes }) }
-          } catch {}
-        }
-        if (free !== undefined && estBytes > free) {
-          const gb = (b: number) => b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`
-          setError(`Not enough server space — need ~${gb(estBytes)}, only ${gb(free)} free. Clear space in Settings or pick a lower quality.`)
-          unqueue()
-          return
-        }
-      }
-    }
-
-    // Confirm processing path. If user wants desktop but it's not online,
-    // ensureProcessingPath shows the modal and waits for a decision.
-    const proceed = await ensureProcessingPath()
-    if (!proceed) { unqueue(); return }
-
-    // Wait for the WebCodecs probe to settle so the auto-pick is correct.
     const probed = webCodecsProbe.current ? await webCodecsProbe.current : false
-    // Auto-pick: instant mode whenever desktop ISN'T being used AND the
-    // browser supports WebCodecs. The server now hands back the raw file
-    // and the client handles any required transcoding (codec mismatch,
-    // pad to 9:16, burn subs) on the iPhone's hardware encoder — way
-    // faster than the droplet's 1-vCPU libx264.
-    const usingDesktop = !!apiBase()
-    const useInstant = !usingDesktop && probed
+    const useInstant = probed
 
-    // On iOS an X file must be re-encoded before Photos accepts it, which the
-    // direct path can only do on-device — so it needs WebCodecs there.
-    if (tryDirect && !usingDesktop && pick?.directUrl && (probed || !isIOS())) {
+    // Direct-from-CDN fast path for X (zero server bandwidth/disk).
+    if (tryDirect && pick?.directUrl && (probed || !isIOS())) {
       startDirectDownload(video, formatId, pick.directUrl, formatLabel, probed)
       return
     }
 
-    // One "Downloading" bar covers the server's download and the phone's pull,
-    // weighted by roughly how long each takes (the PC is fast both ways; the
-    // droplet downloads in seconds but reaches Pakistan at ~1 MiB/s). When the
-    // server converts in between, a single bar would have to run backwards
-    // through the conversion, so the pull stays its own short step instead.
-    const serverConverts = useInstant
-      ? settings.burnSubtitles
-      : isTwitterUrl(video.url) || settings.verticalPad || settings.burnSubtitles
-    const xferShare = serverConverts ? 0 : usingDesktop ? 0.2 : 0.9
+    const xferShare = 0.85
 
     try {
-      const res = await fetch(`${apiBase()}/api/download`, {
+      const turnstileToken = await ensureTurnstileSession()
+      const res = await fetch('/api/download', {
         method: 'POST',
-        headers: apiHeaders(true),
+        headers: requestHeaders(true, turnstileToken),
+        credentials: 'same-origin',
         body: JSON.stringify({
           url: video.url,
           formatId,
@@ -1170,13 +950,13 @@ export default function GrabberApp() {
           playlistIndex: video.playlistIndex,
           verticalPad: settings.verticalPad,
           duration: video.duration,
-          burnSubtitles: settings.burnSubtitles,
           instantMode: useInstant,
           referer: referer.trim() || undefined,
         }),
       })
+      if (res.status === 403) resetTurnstileSession()
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error)
+      if (!res.ok) throw new Error(data.error || 'Failed to start download')
 
       const job: DownloadJob = {
         id: data.id,
@@ -1192,36 +972,22 @@ export default function GrabberApp() {
 
       setDownloads(prev => [job, ...prev])
 
-      // Poll for progress (SSE doesn't work through Cloudflare free tunnel)
-      console.log('[poll] Starting polling for', data.id)
-      let logsSince = 0
       let stopped = false
       let donePrefetched = false
 
-      // Register a cancel handle for this job — lets handleCancelDownload stop us
       cancelHandles.current[data.id] = {
         stop: () => { stopped = true },
       }
       const poll = async () => {
         if (stopped) return
         try {
-          const r = await fetch(`${apiBase()}/api/progress/${data.id}?logsSince=${logsSince}`, { cache: 'no-store', headers: apiHeaders(false) })
-          if (!r.ok) {
-            console.error('[poll] HTTP', r.status)
-            return
-          }
+          const r = await fetch(`/api/progress/${data.id}`, { cache: 'no-store' })
+          if (!r.ok) return
           const state = await r.json()
-          console.log('[poll]', state.status, state.percent + '%', state.speed)
-
-          // Append new logs to debug panel
-          if (state.logs && state.logs.length) {
-            setDebugLogs(prev => [...prev.slice(-80), ...state.logs])
-            logsSince = state.logsTotal
-          }
 
           setDownloads(prev => prev.map(d => {
             if (d.id !== data.id) return d
-            const next = {
+            return {
               ...d,
               status: state.status,
               percent: state.percent,
@@ -1230,27 +996,12 @@ export default function GrabberApp() {
               totalSize: state.totalSize || '',
               fileName: state.fileName || d.fileName,
               error: state.error || d.error,
-              // A conversion nobody predicted (e.g. a VP9 source) sits between
-              // the download and the pull; show the pull as its own step rather
-              // than send the merged bar back to where the download stopped.
               xferShare: state.status === 'converting' || state.status === 'subtitling' ? 0 : d.xferShare,
             }
-            return next
           }))
 
           if (state.status === 'done' && !donePrefetched) {
             donePrefetched = true
-            const usingDesktop = !settings.skipDesktop && !!(desktopTunnelUrl && settings.desktopKey)
-            // WebCodecs handles four jobs locally: 9:16 pad, subtitle burn,
-            // codec transcode (when source isn't iOS-Photos-compatible —
-            // VP9/AV1), AND iOS-fixup for Twitter (H.264 source but with
-            // non-square SAR + odd profile that iOS Photos rejects).
-            //
-            // Both compatibility re-encodes are iOS-ONLY. Desktop and Android
-            // browsers play VP9/AV1 natively, so re-encoding there is pure
-            // loss: it costs minutes and throws away quality (a 2160p AV1
-            // download came back as an 8 MB blur). Pad and subtitles are
-            // explicit user requests, so those still run everywhere.
             const ios = isIOS()
             const needsCodecTranscode = ios
               && !!state.sourceCodec
@@ -1261,44 +1012,28 @@ export default function GrabberApp() {
               const h = new URL(video.url).hostname.replace(/^www\./, '')
               isTwitter = ios && (h === 'twitter.com' || h === 'x.com' || h === 't.co')
             } catch {}
-            const needsWebCodecs = settings.burnSubtitles || settings.verticalPad || needsCodecTranscode || isTwitter
-            const useInstant = !usingDesktop && webCodecsSupported && needsWebCodecs
-            if (needsCodecTranscode) {
-              setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] source codec=${state.sourceCodec} — transcoding on device via WebCodecs`])
-            } else if (isTwitter) {
-              setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] twitter source — re-encoding on device via WebCodecs for iOS Photos`])
-            }
+            const needsWebCodecs = settings.verticalPad || needsCodecTranscode || isTwitter
+            const runOnDevice = webCodecsSupported && needsWebCodecs
             const fileBytes = state.fileSize || 0
             const tooBigForMemory = fileBytes > MAX_INMEMORY_BYTES
-            if (tooBigForMemory) {
-              setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] File is ${(fileBytes / 1048576).toFixed(0)}MB (> ${MAX_INMEMORY_BYTES / 1048576}MB) — downloading directly to disk instead of buffering in memory`])
-            }
-            if (useInstant && !tooBigForMemory) {
-              // Instant mode: fetch raw video, process on-device with WebCodecs.
-              prefetchAndProcess(data.id, state.fileName, state.srt || '', settings.verticalPad, settings.burnSubtitles)
+
+            if (runOnDevice && !tooBigForMemory) {
+              prefetchAndProcess(data.id, state.fileName, settings.verticalPad)
             } else if (!tooBigForMemory && typeof navigator !== 'undefined' && 'share' in navigator) {
               prefetchFile(data.id, state.fileName)
             } else {
-              // Large file (or no share support): stream straight to disk via an
-              // <a download>. Buffering a 400MB+/1GB+ file into a JS Blob (for
-              // share/WebCodecs) OOM-crashes the tab — white flash + reload.
               triggerFileDownload(data.id, state.fileName)
             }
           }
 
           if (state.status === 'done' || state.status === 'error') {
             stopped = true
-            // Buzz on finish: a short double-tap for success, a longer one for error.
             haptic(state.status === 'done' ? [15, 40, 15] : [60, 40, 60])
-            console.log('[poll] Terminal state reached, stopping')
             return
           }
-        } catch (err) {
-          console.error('[poll] Error', err)
-        }
+        } catch {}
       }
 
-      // Poll every 500ms
       const interval = setInterval(() => {
         if (stopped) {
           clearInterval(interval)
@@ -1306,7 +1041,6 @@ export default function GrabberApp() {
         }
         poll()
       }, 500)
-      // Immediate first poll
       poll()
     } catch (err: any) {
       setError(err.message || 'Failed to start download')
@@ -1314,12 +1048,9 @@ export default function GrabberApp() {
     }
   }
 
-  // X straight from its CDN to the phone: no server job, so downloading and
-  // "send to phone" are the same step. Any failure before the file is in hand
-  // falls back to the server path, so the user still gets the video.
+  // X straight from its CDN to the phone: zero server traffic.
   const startDirectDownload = async (video: VideoInfo, formatId: string, directUrl: string, formatLabel: string, canProcess: boolean) => {
     const id = `direct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
-    const log = (msg: string) => setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] ${msg}`])
     const ac = new AbortController()
     cancelHandles.current[id] = { stop: () => {}, abort: ac }
     const job: DownloadJob = {
@@ -1334,7 +1065,6 @@ export default function GrabberApp() {
       startedAt: Date.now(),
     }
     setDownloads(prev => [job, ...prev])
-    log(`direct: ${formatLabel} from ${new URL(directUrl).host}`)
 
     let blob: Blob
     try {
@@ -1347,12 +1077,8 @@ export default function GrabberApp() {
           totalSize: `${(total / 1048576).toFixed(2)}MiB`,
         }))
       })
-    } catch (err: any) {
-      // Cancelled: handleCancelDownload has already marked the card.
+    } catch {
       if (ac.signal.aborted) return
-      log(err instanceof DirectTooBigError
-        ? `direct: too big to hold in memory (${err.message}) — using the server`
-        : `direct: failed (${err?.message || err}) — using the server`)
       delete cancelHandles.current[id]
       setDownloads(prev => prev.filter(d => d.id !== id))
       handleDownload(video, formatId, formatLabel, { noDirect: true })
@@ -1364,17 +1090,13 @@ export default function GrabberApp() {
     setDownloads(prev => prev.map(d => d.id !== id ? d : {
       ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
     }))
-    log(`direct: done, ${(blob.size / 1048576).toFixed(1)} MB`)
 
-    // X files need the iOS-compat re-encode before Photos takes them, same as
-    // on the server path; elsewhere only an explicit 9:16 pad needs the worker.
     if (canProcess && (isIOS() || settings.verticalPad)) {
       try {
-        await processOnDevice(id, blob, name, '', settings.verticalPad, false)
+        await processOnDevice(id, blob, name, settings.verticalPad)
         return
       } catch (err: any) {
         if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
-        log(`direct: device processing failed (${err?.message || err}) — keeping the original file`)
         setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
       }
     }
@@ -1383,26 +1105,19 @@ export default function GrabberApp() {
     delete cancelHandles.current[id]
   }
 
-  // Pre-fetch file from server into cache (with progress), called automatically when download completes on mobile
+  // Pre-fetch file from server into cache (with progress)
   const prefetchFile = async (id: string, fileName: string) => {
-    const fileUrl = `${apiBase()}/api/file/${id}`
+    const fileUrl = `/api/file/${id}`
     const name = fileName || 'video.mp4'
-    // Register an abort handle so the X button actually stops the transfer —
-    // without this, cancelling during "Preparing…" only updated the card while
-    // the fetch kept pulling the whole file in the background.
     const ac = new AbortController()
     const existing = cancelHandles.current[id] || { stop: () => {} }
     cancelHandles.current[id] = { ...existing, abort: ac }
     try {
       setSaveProgress(prev => ({ ...prev, [id]: 0 }))
-      const res = await fetch(fileUrl, { headers: apiHeaders(false), signal: ac.signal })
+      const res = await fetch(fileUrl, { signal: ac.signal })
       const contentLength = res.headers.get('content-length')
       const total = contentLength ? parseInt(contentLength, 10) : 0
 
-      // Safety net: never buffer a large file into memory (OOM-crashes the
-      // tab). If it's over the limit, abandon the stream and hand off to a
-      // plain <a download> that writes straight to disk. Covers the manual
-      // "Save to Photos" tap and any retry, not just the auto path above.
       if (total > MAX_INMEMORY_BYTES) {
         try { await res.body?.cancel() } catch {}
         setSaveProgress(prev => { const n = { ...prev }; delete n[id]; return n })
@@ -1432,19 +1147,14 @@ export default function GrabberApp() {
           }
         }
         setSaveProgress(prev => ({ ...prev, [id]: 100 }))
-        // Hand the chunks straight to Blob — no manual concat. Saves a 2nd
-        // full-size copy in memory; iOS Safari OOM-kills the tab around
-        // ~250 MB peak, which a 100 MB video could hit with double-buffering.
         blob = new Blob(chunks, { type: 'video/mp4' })
       } else {
         setSaveProgress(prev => ({ ...prev, [id]: -1 }))
         blob = await res.blob()
       }
 
-      // Reject suspiciously small files — server-side guard already rejects
-      // < 1 KB but defend in depth in case it slips through.
       if (blob.size < 1024) {
-        setError(`Got a ${blob.size}-byte file — server likely returned a stream error. Try again or turn off Skip Desktop.`)
+        setError('Download returned an incomplete file. Please try again.')
         setSaveProgress(prev => { const n = { ...prev }; delete n[id]; return n })
         return
       }
@@ -1457,39 +1167,27 @@ export default function GrabberApp() {
       setSaveEta(prev => { const n = { ...prev }; delete n[id]; return n })
       setFileReady(prev => ({ ...prev, [id]: true }))
     } catch {
-      // Prefetch failed or was cancelled — clear progress, user can tap to retry
       setSaveProgress(prev => { const n = { ...prev }; delete n[id]; return n })
       setSaveSpeed(prev => { const n = { ...prev }; delete n[id]; return n })
       setSaveEta(prev => { const n = { ...prev }; delete n[id]; return n })
     }
   }
 
-  // Run the WebCodecs worker on a file already in memory, then cache the
-  // result for Save to Photos. Throws on failure or cancel; callers decide
-  // the fallback.
-  const processOnDevice = async (id: string, rawBlob: Blob, name: string, srt: string, padTo9x16: boolean, burnSubtitles: boolean) => {
+  // Run the WebCodecs worker on a file already in memory, then cache the result.
+  const processOnDevice = async (id: string, rawBlob: Blob, name: string, padTo9x16: boolean) => {
     setInstantProgress(prev => ({ ...prev, [id]: { pct: 0, stage: 'Starting device encoder...' } }))
-    setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] Instant mode: starting WebCodecs worker (${(rawBlob.size / 1024 / 1024).toFixed(1)} MB)`])
 
     const handle = runWorker(
       rawBlob,
-      { padTo9x16, burnSubtitles, srt },
+      { padTo9x16, burnSubtitles: false, srt: '' },
       (pct, stage) => {
         setInstantProgress(prev => ({ ...prev, [id]: { pct, stage } }))
       },
-      (msg) => {
-        // Worker console.log / warn / error forwarded to our on-screen debug panel
-        setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] [worker] ${msg}`])
-      },
     )
-    // Register worker in cancel handles so the cancel button can terminate it
     const existingHandle = cancelHandles.current[id] || { stop: () => {} }
     cancelHandles.current[id] = { ...existingHandle, worker: handle }
     const processed = await handle.promise
 
-    setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] Instant mode done: ${(processed.size / 1024 / 1024).toFixed(1)} MB`])
-
-    // Swap the cached file for the processed version, enable Save to Photos
     const outName = name.replace(/\.[^.]+$/, '') + '_processed.mp4'
     fileCache.current[id] = new File([processed], outName, { type: 'video/mp4' })
     setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
@@ -1497,21 +1195,18 @@ export default function GrabberApp() {
     delete cancelHandles.current[id]
   }
 
-  // Instant mode: fetch raw video from server, then process locally via WebCodecs worker.
-  // Shows green "Preparing..." during fetch, then cyan "Processing on device..." during encode.
-  const prefetchAndProcess = async (id: string, fileName: string, srt: string, padTo9x16: boolean, burnSubtitles: boolean) => {
-    const fileUrl = `${apiBase()}/api/file/${id}`
+  // Fetch raw video from server, then process locally via WebCodecs worker.
+  const prefetchAndProcess = async (id: string, fileName: string, padTo9x16: boolean) => {
+    const fileUrl = `/api/file/${id}`
     const name = fileName || 'video.mp4'
 
-    // Register abort controller for the fetch (cancel button can trigger this)
     const ac = new AbortController()
     const existing = cancelHandles.current[id] || { stop: () => {} }
     cancelHandles.current[id] = { ...existing, abort: ac }
 
     try {
-      // Step 1: fetch raw video from server with progress (same as prefetchFile)
       setSaveProgress(prev => ({ ...prev, [id]: 0 }))
-      const res = await fetch(fileUrl, { signal: ac.signal, headers: apiHeaders(false) })
+      const res = await fetch(fileUrl, { signal: ac.signal })
       const contentLength = res.headers.get('content-length')
       const total = contentLength ? parseInt(contentLength, 10) : 0
       let rawBlob: Blob
@@ -1535,7 +1230,6 @@ export default function GrabberApp() {
             setSaveEta(prev => ({ ...prev, [id]: formatEta((total - received) / bps) }))
           }
         }
-        // Skip manual concat — see prefetchFile for the iOS Safari OOM rationale.
         rawBlob = new Blob(chunks, { type: 'video/mp4' })
       } else {
         setSaveProgress(prev => ({ ...prev, [id]: -1 }))
@@ -1545,26 +1239,16 @@ export default function GrabberApp() {
       setSaveSpeed(prev => { const n = { ...prev }; delete n[id]; return n })
       setSaveEta(prev => { const n = { ...prev }; delete n[id]; return n })
 
-      // Same tiny-file guard as prefetchFile — bail before WebCodecs decodes garbage.
       if (rawBlob.size < 1024) {
-        setError(`Got a ${rawBlob.size}-byte file — server likely returned a stream error. Try again or turn off Skip Desktop.`)
+        setError('Download returned an incomplete file. Please try again.')
         return
       }
 
-      // Steps 2–3: WebCodecs worker — local pad + burn subs — then Save to Photos.
-      await processOnDevice(id, rawBlob, name, srt, padTo9x16, burnSubtitles)
+      await processOnDevice(id, rawBlob, name, padTo9x16)
     } catch (err: any) {
-      // If cancelled, the fetch / worker was aborted intentionally — don't fall through
-      if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) {
-        setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] Cancelled by user`])
-        return
-      }
-      console.error('[instant] failed:', err)
-      setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] Instant mode error: ${err?.message || err}`])
-      // Clear instant progress, keep saveProgress clear too
+      if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
       setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
       setSaveProgress(prev => { const n = { ...prev }; delete n[id]; return n })
-      // Fall back to plain prefetch so user can at least download the un-processed video
       prefetchFile(id, fileName)
     }
   }
@@ -1573,38 +1257,23 @@ export default function GrabberApp() {
   const handleSaveToPhotos = async (id: string, fileName: string) => {
     const cached = fileCache.current[id]
     if (!cached) {
-      // A direct download only ever existed in memory; the server has no copy.
       if (id.startsWith('direct-')) {
         setError('That video is no longer in memory. Download it again.')
         return
       }
-      setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] Save: no cached file, re-fetching`])
       prefetchFile(id, fileName)
       return
     }
 
-    // Rebuild file with a safe filename (strip emojis/special chars that break navigator.share)
     const safeName = (cached.name || 'video.mp4').replace(/[^\w.\-]/g, '_').replace(/_+/g, '_')
     const safeFile = new File([cached], safeName, { type: 'video/mp4' })
 
-    setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] Save: ${safeName} (${Math.round(safeFile.size / 1024)}KB)`])
-
-    // Once iOS Safari's share state is broken, navigator.share() throws
-    // InvalidStateError forever (only a tab reload clears it). Skip straight
-    // to the blob-URL download in that case so the user still gets the file.
     if (shareStateBroken.current) {
-      setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] Safari share stuck — using download fallback`])
       handleDirectDownload(id, fileName)
       return
     }
-
-    if (shareInFlight.current) {
-      setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] Share already pending — ignoring tap`])
-      return
-    }
-
+    if (shareInFlight.current) return
     if (navigator.canShare && !navigator.canShare({ files: [safeFile] })) {
-      setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] canShare() returned false`])
       handleDirectDownload(id, fileName)
       return
     }
@@ -1612,13 +1281,9 @@ export default function GrabberApp() {
     shareInFlight.current = true
     try {
       await navigator.share({ files: [safeFile] })
-      setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] Share sheet opened`])
     } catch (err: any) {
-      setDebugLogs(prev => [...prev.slice(-50), `[${new Date().toLocaleTimeString()}] Share error: ${err?.name} - ${err?.message}`])
       if (err?.name === 'AbortError') return
       if (err?.name === 'InvalidStateError') {
-        // Safari's share state is stuck — every subsequent share() will throw
-        // until the tab reloads. Mark it broken so future taps take the fallback.
         shareStateBroken.current = true
         handleDirectDownload(id, fileName)
       }
@@ -1645,14 +1310,9 @@ export default function GrabberApp() {
     triggerFileDownload(id, fileName)
   }
 
-  // Desktop fallback — normal browser download
+  // Browser download fallback
   const triggerFileDownload = (id: string, fileName: string) => {
-    // For desktop-routed downloads we have to pass the cookie key via the
-    // URL — Safari strips custom headers from <a download> navigations,
-    // so the desktop's webserver would 401 without an inline key.
-    const usingDesktop = !settings.skipDesktop && !!(desktopTunnelUrl && settings.desktopKey)
-    const keyParam = usingDesktop ? `?key=${encodeURIComponent(settings.desktopKey)}` : ''
-    const fileUrl = `${apiBase()}/api/file/${id}${keyParam}`
+    const fileUrl = `/api/file/${id}`
     const name = fileName || 'video.mp4'
     const a = document.createElement('a')
     a.href = fileUrl
@@ -1710,37 +1370,7 @@ export default function GrabberApp() {
     setDownloads(prev => prev.filter(d => d.id !== id))
   }
 
-  // Tapping the Build number asks whichever backend is doing the work (the
-  // droplet when Skip Desktop is on, else the desktop) to print a full
-  // diagnostic block — jobs, errors, Python tracebacks, proxy, pool, disk —
-  // to ITS terminal. Also mirrors the snapshot into the on-page debug panel
-  // and the browser console so it's visible without terminal access.
-  const dumpServerDebug = async () => {
-    const stamp = new Date().toLocaleTimeString()
-    setDebugLogs(prev => [...prev.slice(-80), `[${stamp}] Build tapped → requesting server diagnostic dump (${apiBase() || 'droplet'})...`])
-    try {
-      const res = await fetch(`${apiBase()}/api/debug`, { method: 'POST', cache: 'no-store', headers: apiHeaders(false) })
-      if (!res.ok) {
-        setDebugLogs(prev => [...prev.slice(-80), `[${stamp}] debug dump failed: HTTP ${res.status} (no /api/debug on this backend?)`])
-        return
-      }
-      const snap = await res.json()
-      console.log('[debug] server snapshot:', snap)
-      const failed = (snap.jobs || []).filter((j: any) => j.status === 'error')
-      setDebugLogs(prev => [
-        ...prev.slice(-80),
-        `[${stamp}] dumped to server terminal — proxy=${snap.env?.proxyUrl || 'NONE'} pool=${JSON.stringify(snap.pool)} jobs=${snap.jobCount}`,
-        ...failed.map((j: any) => `[${stamp}]   FAILED ${j.url} → ${j.error || 'unknown'}`),
-      ])
-    } catch (err: any) {
-      setDebugLogs(prev => [...prev.slice(-80), `[${stamp}] debug dump error: ${err?.message || err}`])
-    }
-  }
-
   const handleCancelDownload = async (id: string) => {
-    setDebugLogs(prev => [...prev.slice(-80), `[${new Date().toLocaleTimeString()}] Cancelling ${id}`])
-
-    // 1. Stop local polling, abort fetches, terminate worker
     const handle = cancelHandles.current[id]
     if (handle) {
       try { handle.stop() } catch {}
@@ -1749,14 +1379,10 @@ export default function GrabberApp() {
       delete cancelHandles.current[id]
     }
 
-    // 2. Tell server to kill child processes and delete the file — unless the
-    //    phone was fetching from the CDN itself, when there's no server job.
     if (!id.startsWith('direct-')) {
       try {
-        await fetch(`${apiBase()}/api/cancel/${id}`, { method: 'POST', cache: 'no-store', headers: apiHeaders(false) })
-      } catch (err) {
-        console.error('[cancel] server request failed', err)
-      }
+        await fetch(`/api/cancel/${id}`, { method: 'POST', cache: 'no-store' })
+      } catch {}
     }
 
     // 3. Clear any per-id progress state
@@ -1796,20 +1422,14 @@ export default function GrabberApp() {
       {/* App shell — the whole app lives in a molded slate box centered on
           the black page (full-bleed on phones, boxed from sm: up). */}
       <div className="app-shell w-full max-w-lg flex-1 flex flex-col overflow-hidden">
-      {/* Toolbar — beveled console strip: tappable Build tag (debug panel),
-          live clock, raised Settings button. Build lives here because
-          iPhone's home indicator was getting in the way of tapping it. */}
+      {/* Invisible Turnstile bot check (renders nothing when site key is unset) */}
+      <TurnstileGate />
+
+      {/* Toolbar — clean public console strip */}
       <header className="w-full px-3 pt-3">
         <div className="toolbar flex items-center justify-between gap-2 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-primary">
-          <button
-            onClick={() => setShowGallery(true)}
-            className="raised px-2.5 py-1 text-[10px] font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-            title="Files on the server"
-          >
-            <span className="inline-flex items-center gap-1.5"><Images size={12} /> Gallery</span>
-          </button>
-          <span onClick={() => { setShowDebug(s => !s); dumpServerDebug() }} className="cursor-pointer hover:text-danger transition-colors py-1.5">
-            Build {process.env.NEXT_PUBLIC_BUILD || 'dev'}
+          <span className="py-1 text-text-muted">
+            No ads · {webCodecsSupported ? 'On-device encoder' : 'Direct download'}
           </span>
           <button
             onClick={() => setShowSettings(!showSettings)}
@@ -1821,13 +1441,7 @@ export default function GrabberApp() {
         </div>
       </header>
 
-      {/* Gallery — same slide-up treatment as Settings. Lists what's actually
-          on the server so it can be shared or deleted from one place. */}
-      {showGallery && <GallerySheet onClose={() => setShowGallery(false)} />}
-
-      {/* Settings — bottom sheet: slides up over the page like a native app
-          instead of shoving the content down. Tap the dimmed backdrop (or the
-          gear again) to close. */}
+      {/* Settings — bottom sheet */}
       {showSettings && (
         <div className="fixed inset-0 z-50">
           <div
@@ -1838,12 +1452,11 @@ export default function GrabberApp() {
             className="absolute bottom-0 inset-x-0 mx-auto w-full max-w-lg sheet-panel max-h-[85vh] overflow-y-auto overscroll-contain px-4 pt-2 space-y-4 animate-sheet-up"
             style={{ paddingBottom: 'calc(1.25rem + env(safe-area-inset-bottom))' }}
           >
-          {/* Grab handle — signals "this is a sheet" */}
           <div className="mx-auto h-1.5 w-10 bg-surface-2 border border-subtle" />
           <div className="flex items-center justify-between">
             <p className="pixel-head text-xs font-bold uppercase tracking-[0.24em]">Settings</p>
             <button
-              onClick={() => setSettings(s => ({ ...defaultSettings, desktopKey: s.desktopKey }))}
+              onClick={() => setSettings(defaultSettings)}
               className="text-xs uppercase tracking-wider text-text-muted hover:text-accent transition-colors"
             >
               Reset
@@ -1853,7 +1466,7 @@ export default function GrabberApp() {
           <div className="flex items-center justify-between">
             <div>
               <p className="text-sm font-medium text-text-primary">Auto-detect clipboard</p>
-              <p className="text-xs text-text-muted">Automatically detects video URLs when you copy them</p>
+              <p className="text-xs text-text-muted">Reads copied links when returning to this tab (asks browser permission)</p>
             </div>
             <label className="relative inline-flex cursor-pointer">
               <input type="checkbox" checked={settings.autoDetect} onChange={(e) => setSettings(s => ({ ...s, autoDetect: e.target.checked }))} className="sr-only peer" />
@@ -1864,7 +1477,7 @@ export default function GrabberApp() {
           <div className="flex items-center justify-between">
             <div>
               <p className="text-sm font-medium text-text-primary">Auto best quality</p>
-              <p className="text-xs text-text-muted">Instantly downloads best quality when URL is detected</p>
+              <p className="text-xs text-text-muted">Starts the highest quality automatically when a link is fetched</p>
             </div>
             <label className="relative inline-flex cursor-pointer">
               <input type="checkbox" checked={settings.autoBest} onChange={(e) => setSettings(s => ({ ...s, autoBest: e.target.checked }))} className="sr-only peer" />
@@ -1875,7 +1488,7 @@ export default function GrabberApp() {
           <div className="flex items-center justify-between">
             <div>
               <p className="text-sm font-medium text-text-primary">Pad to 9:16 vertical</p>
-              <p className="text-xs text-text-muted">Adds black bars for Reels/TikTok</p>
+              <p className="text-xs text-text-muted">Adds black bars for Reels/TikTok privately in your browser</p>
             </div>
             <label className="relative inline-flex cursor-pointer">
               <input type="checkbox" checked={settings.verticalPad} onChange={(e) => setSettings(s => ({ ...s, verticalPad: e.target.checked }))} className="sr-only peer" />
@@ -1883,150 +1496,14 @@ export default function GrabberApp() {
             </label>
           </div>
 
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Burn English subtitles</p>
-              <p className="text-xs text-text-muted">Auto-translates and burns subtitles into the video</p>
-            </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.burnSubtitles} onChange={(e) => setSettings(s => ({ ...s, burnSubtitles: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
-
-          {/* Skip-desktop override. Greyed out until a desktopKey is set —
-              if no desktop is configured there's nothing to skip. */}
-          <div className={`flex items-center justify-between ${!settings.desktopKey ? 'opacity-40' : ''}`}>
-            <div>
-              <p className="text-sm font-medium text-text-primary">Skip desktop</p>
-              <p className="text-xs text-text-muted">Bypass your PC for this session — process on phone/server instead</p>
-            </div>
-            <label className={`relative inline-flex ${settings.desktopKey ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
-              <input
-                type="checkbox"
-                disabled={!settings.desktopKey}
-                checked={settings.skipDesktop}
-                onChange={(e) => setSettings(s => ({ ...s, skipDesktop: e.target.checked }))}
-                className="sr-only peer"
-              />
-              <div className="cb-box" />
-            </label>
-          </div>
-
-          {/* Live status of where this download will run */}
-          <div className="text-xs text-text-muted pt-2 border-t border-subtle">
-            {settings.skipDesktop && settings.desktopKey
-              ? <>Skipping desktop — {webCodecsSupported ? 'processing on this device (WebCodecs)' : 'processing on the Grabber server'}</>
-              : desktopTunnelUrl && settings.desktopKey
-                ? <>Routing through your desktop (NVENC) — <span className="text-success">{new URL(desktopTunnelUrl).hostname}</span></>
-                : webCodecsSupported
-                  ? 'Processing on this device (WebCodecs)'
-                  : 'Processing on the Grabber server'}
-          </div>
-
-          {/* Server disk usage — sleek bar. The accent segment is the part
-              Clear can free (Grabber downloads/photos); the muted segment is
-              OS/swap and is untouchable. */}
-          {diskInfo && (() => {
-            const { totalBytes, freeBytes, grabberBytes } = diskInfo
-            const fmt = (b: number) => b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0, Math.round(b / 1e6))} MB`
-            const used = Math.max(0, totalBytes - freeBytes)
-            const osBytes = Math.max(0, used - grabberBytes)
-            const pct = (b: number) => totalBytes > 0 ? Math.min(100, (b / totalBytes) * 100) : 0
-            return (
-              <div className="pt-3 border-t border-subtle space-y-2">
-                <div className="flex items-center justify-between">
-                  <p className="text-xs text-text-secondary">Server disk</p>
-                  <p className="text-xs text-text-muted font-mono">{fmt(freeBytes)} free of {fmt(totalBytes)}</p>
-                </div>
-                <div className="tbar-track flex h-3 w-full overflow-hidden">
-                  <div className="bg-[#5a6273] transition-all duration-300" style={{ width: `${pct(osBytes)}%` }} title="System (not clearable)" />
-                  <div className="tbar-fill text-[#4fc455] transition-all duration-300" style={{ width: `${pct(grabberBytes)}%` }} title="Grabber downloads (clearable)" />
-                </div>
-                <button
-                  onClick={clearDisk}
-                  disabled={clearingDisk || grabberBytes < 1024 * 1024}
-                  className="flex items-center gap-1.5 text-xs text-text-secondary hover:text-text-primary disabled:text-text-muted disabled:hover:text-text-muted transition-colors"
-                  title="Deletes finished downloads & photos only — never system files"
-                >
-                  {clearingDisk
-                    ? <><Loader size={12} className="animate-spin" /> Clearing…</>
-                    : grabberBytes >= 1024 * 1024
-                      ? <><Trash2 size={12} /> Clear {fmt(grabberBytes)} of downloads</>
-                      : <><Trash2 size={12} /> Nothing to clear</>}
-                </button>
-              </div>
-            )
-          })()}
-
-          {/* Advanced — collapsed by default */}
-          <button
-            onClick={() => setShowAdvanced(s => !s)}
-            className="flex items-center gap-1 text-xs text-text-muted hover:text-text-primary transition-colors"
-          >
-            <ChevronDown size={14} className={`transition-transform ${showAdvanced ? '' : '-rotate-90'}`} />
-            Advanced
-          </button>
-
-          {showAdvanced && (
-            <div className="space-y-4 pl-3 border-l border-subtle">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-medium text-text-primary">Direct download</p>
-                  <p className="text-xs text-text-muted">Skips server entirely (Grabber Helper extension only)</p>
-                </div>
-                <label className="relative inline-flex cursor-pointer">
-                  <input type="checkbox" checked={settings.directDownload} onChange={(e) => setSettings(s => ({ ...s, directDownload: e.target.checked }))} className="sr-only peer" />
-                  <div className="cb-box" />
-                </label>
-              </div>
-
-              <div>
-                <p className="text-sm font-medium text-text-primary">Desktop cookie key</p>
-                <p className="text-xs text-text-muted mb-2">Routes downloads through your PC's NVENC if set + the desktop app is online</p>
-                <input
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="Optional"
-                  value={settings.desktopKey}
-                  onChange={(e) => setSettings(s => ({ ...s, desktopKey: e.target.value }))}
-                  style={{ WebkitTextSecurity: 'disc' } as any}
-                  className="w-full h-10 px-3 text-xs inset-field focus:outline-none font-mono"
-                />
-              </div>
-
-              <p className="text-xs text-text-muted">
-                Install the Grabber Helper Chrome extension for YouTube cookie sync
-              </p>
-            </div>
-          )}
-          </div>
-        </div>
-      )}
-
-      {/* Modal: desktop key set but tunnel offline */}
-      {fallbackModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="panel p-5 max-w-sm w-full space-y-3">
-            <h3 className="text-base text-text-primary font-semibold">Desktop not online</h3>
-            <p className="text-sm text-text-secondary">
-              Your PC's Grabber app isn't reachable. Continue and process on this device instead?
+          <div className="text-xs text-text-muted pt-3 border-t border-subtle space-y-1">
+            <p>
+              {webCodecsSupported
+                ? 'Video conversion & 9:16 padding run privately on your device (WebCodecs).'
+                : 'Your browser does not support WebCodecs; raw files download directly.'}
             </p>
-            <div className="flex gap-2 justify-end pt-2">
-              <button
-                onClick={() => { fallbackModal.resolve(false); setFallbackModal(null) }}
-                className="h-10 px-4 text-sm raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => { setAcceptedFallback(true); fallbackModal.resolve(true); setFallbackModal(null) }}
-                className="h-10 px-4 text-sm raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-              >
-                Continue
-              </button>
-            </div>
+            <p>Limits: 500 MB / 45 min per video · up to 20 items per photo post · files auto-delete right after download.</p>
+          </div>
           </div>
         </div>
       )}
@@ -2477,16 +1954,19 @@ export default function GrabberApp() {
 
         {/* Empty state */}
         {videos.length === 0 && !loading && feed.length === 0 && (
-          <div className="text-center py-12">
-            <Download size={40} strokeWidth={1.5} className="mx-auto mb-3 text-[#f4f5f7]" style={{ filter: 'drop-shadow(1.5px 1.5px 0 #22262e)' }} />
+          <div className="text-center py-8 space-y-3">
+            <Download size={36} strokeWidth={1.5} className="mx-auto text-[#f4f5f7]" style={{ filter: 'drop-shadow(1.5px 1.5px 0 #22262e)' }} />
             <p className="pixel-head text-sm font-bold uppercase tracking-[0.14em]">
               Paste a link to get started
             </p>
-            <p className="text-xs mt-2 text-[#d3d7de]">
-              Videos, photos and carousels from YouTube, TikTok, Instagram, X and 1800+ sites
+            <p className="text-xs text-[#d3d7de]">
+              Videos, audio, photos &amp; carousels from YouTube, Instagram, X, TikTok and 1800+ sites
+            </p>
+            <p className="text-[11px] text-[#aebfd8]">
+              Free · No ads · Max 500 MB / 45 min · Files auto-delete after download
             </p>
             {settings.autoDetect && (
-              <p className="text-xs mt-3 text-[#aebfd8]">
+              <p className="text-xs text-[#aebfd8]">
                 Clipboard auto-detection is on
               </p>
             )}
@@ -2494,19 +1974,29 @@ export default function GrabberApp() {
         )}
       </main>
 
-      {/* Debug panel */}
-      {showDebug && (
-        <div className="border-t-2 border-subtle bg-[#1a1d24] px-4 py-2 max-h-48 overflow-y-auto">
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-[10px] text-[#e0bd4a] uppercase tracking-[0.2em] font-mono">Debug Log</span>
-            <button onClick={() => setDebugLogs([])} className="text-xs text-[#8b93a5] hover:text-white">Clear</button>
+      {/* Quiet, non-corporate footer */}
+      <footer className="w-full px-3 pb-3 pt-1">
+        <div className="toolbar flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[10px] text-text-muted">
+          <span>No ads, no trackers · Ephemeral temp storage</span>
+          <div className="flex items-center gap-3 font-semibold uppercase tracking-wider">
+            {DESKTOP_URL && (
+              <a href={DESKTOP_URL} target="_blank" rel="noopener noreferrer" className="text-text-primary hover:text-accent transition-colors">
+                Desktop App
+              </a>
+            )}
+            {SUPPORT_URL && (
+              <a href={SUPPORT_URL} target="_blank" rel="noopener noreferrer" className="text-text-primary hover:text-accent transition-colors">
+                Support
+              </a>
+            )}
+            {DMCA_EMAIL && (
+              <a href={`mailto:${DMCA_EMAIL}`} className="text-text-primary hover:text-accent transition-colors">
+                DMCA
+              </a>
+            )}
           </div>
-          <pre className="text-xs text-[#4fc455] font-mono whitespace-pre-wrap break-all">
-            {debugLogs.length === 0 ? 'No logs yet — start a download to see polling + worker output.' : ''}
-            {debugLogs.join('\n')}
-          </pre>
         </div>
-      )}
+      </footer>
       </div>
 
     </div>
