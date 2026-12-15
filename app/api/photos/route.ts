@@ -7,6 +7,8 @@ import {
   sanitizePublicError,
   validatePublicUrl,
 } from '@/lib/security'
+import { clientIpFrom, downloadLimiter, ipConcurrency } from '@/lib/rate-limit'
+import { checkTurnstileRequest } from '@/lib/turnstile'
 
 export const dynamic = 'force-dynamic'
 
@@ -23,8 +25,27 @@ export async function POST(req: NextRequest) {
   if (!isAllowedOrigin(origin)) {
     return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
   }
-  const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'POST, OPTIONS') }
+  const headers: Record<string, string> = {
+    'Cache-Control': 'no-store',
+    ...corsHeadersFor(origin, 'POST, OPTIONS'),
+  }
 
+  const ip = clientIpFrom(req)
+  const rl = downloadLimiter.check(ip)
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Download rate limit reached. Please wait a moment before trying again.' },
+      { status: 429, headers: { ...headers, 'Retry-After': String(rl.retryAfterSec) } },
+    )
+  }
+
+  const ts = await checkTurnstileRequest(req, ip)
+  if (!ts.ok) {
+    return NextResponse.json({ error: ts.error || 'Verification required.' }, { status: 403, headers })
+  }
+  if (ts.setCookie) headers['Set-Cookie'] = ts.setCookie
+
+  let acquiredId: string | null = null
   try {
     const body = await req.json()
     const checkedUrl = await validatePublicUrl(body?.url)
@@ -32,9 +53,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: checkedUrl.error }, { status: 400, headers })
     }
     const id = uuid()
+    if (!ipConcurrency.tryAcquire(ip, id)) {
+      return NextResponse.json(
+        { error: 'You already have downloads running. Please wait for one to finish.' },
+        { status: 429, headers: { ...headers, 'Retry-After': '5' } },
+      )
+    }
+    acquiredId = id
     startPhotoJob(id, checkedUrl.url)
     return NextResponse.json({ id }, { headers })
   } catch (err: any) {
+    if (acquiredId) ipConcurrency.release(acquiredId)
     if (err instanceof PhotoQueueFullError) {
       return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
     }

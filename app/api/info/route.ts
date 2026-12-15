@@ -7,6 +7,8 @@ import {
   validateOptionalReferer,
   validatePublicUrl,
 } from '@/lib/security'
+import { clientIpFrom, infoLimiter } from '@/lib/rate-limit'
+import { checkTurnstileRequest } from '@/lib/turnstile'
 
 export const dynamic = 'force-dynamic'
 
@@ -23,7 +25,25 @@ export async function GET(req: NextRequest) {
   if (!isAllowedOrigin(origin)) {
     return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
   }
-  const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'GET, OPTIONS') }
+  const headers: Record<string, string> = {
+    'Cache-Control': 'no-store',
+    ...corsHeadersFor(origin, 'GET, OPTIONS'),
+  }
+
+  const ip = clientIpFrom(req)
+  const rl = infoLimiter.check(ip)
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Too many lookups. Please wait a few seconds and try again.' },
+      { status: 429, headers: { ...headers, 'Retry-After': String(rl.retryAfterSec) } },
+    )
+  }
+
+  const ts = await checkTurnstileRequest(req, ip)
+  if (!ts.ok) {
+    return NextResponse.json({ error: ts.error || 'Verification required.' }, { status: 403, headers })
+  }
+  if (ts.setCookie) headers['Set-Cookie'] = ts.setCookie
 
   const rawUrl = req.nextUrl.searchParams.get('url')
   const checkedUrl = await validatePublicUrl(rawUrl)

@@ -7,6 +7,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { sanitizePublicError } from './security'
+import { ipConcurrency } from './rate-limit'
 
 export class PhotoQueueFullError extends Error {
   readonly statusCode = 503
@@ -348,6 +349,7 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
       slotReleased = true
       if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
       runningPhotos = Math.max(0, runningPhotos - 1)
+      ipConcurrency.release(id)
       drainPhotoQueue()
     }
 
@@ -446,5 +448,6 @@ export function cancelPhotoJob(id: string) {
     try { job.proc.kill('SIGKILL') } catch {}
     job.proc = undefined
   }
+  ipConcurrency.release(id)
   deletePhotoJob(id)
 }

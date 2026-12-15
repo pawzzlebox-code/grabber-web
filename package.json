@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test": "node --test tests/security.test.ts tests/stage2.test.ts",
+    "test": "node --test tests/security.test.ts tests/stage2.test.ts tests/stage3.test.ts",
     "test:security": "node --test tests/security.test.ts"
   },
   "dependencies": {

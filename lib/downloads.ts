@@ -5,6 +5,12 @@ import os from 'os'
 import { dispatchDownload, dispatchExtractInfo, QueueFullError } from './ytdlp-pool'
 import { sanitizePublicError } from './security'
 import { BoundedCache } from './cache'
+import { canonicalizeCacheUrl } from './url-canonical'
+import { ipConcurrency, pickFallbackProxy, redactProxyUrl } from './rate-limit'
+
+// Upstream failures that indicate our direct/IPv6 egress was rate-limited or
+// blocked — worth retrying once through FALLBACK_PROXY_URLS when configured.
+const UPSTREAM_BLOCK_RE = /429|too many requests|rate.?limit|http error 403|sign in to confirm you.?re not a bot|empty media|blocked|connection reset|econnreset/i
 
 export { QueueFullError }
 
@@ -478,20 +484,27 @@ function buildVideoInfo(json: any, twitter: boolean, fallbackUrl: string, index?
   }
 }
 
-export async function fetchVideoInfo(url: string, attempt = 0, referer?: string): Promise<VideoInfo[]> {
+export async function fetchVideoInfo(
+  url: string,
+  attempt = 0,
+  referer?: string,
+  overrideProxy?: string,
+  triedFallbackProxy = false,
+): Promise<VideoInfo[]> {
   if (isChannelOrPlaylist(url)) {
     throw new Error('Channel and playlist URLs are not supported. Please paste a link to a specific video.')
   }
 
-  // Serve a fresh-enough cached result instantly.
-  const cached = infoCache.get(url)
+  // Serve a fresh-enough cached result instantly (canonicalized to strip tracking params).
+  const cacheKey = canonicalizeCacheUrl(url)
+  const cached = infoCache.get(cacheKey)
   if (cached) {
     return cached
   }
 
   const twitter = isTwitterUrl(url)
   const proxyA = proxyArgs(url)
-  const proxy = proxyA.length ? proxyA[1] : undefined
+  const proxy = overrideProxy ?? (proxyA.length ? proxyA[1] : undefined)
 
   return new Promise((resolve, reject) => {
     const jobId = `info-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
@@ -521,7 +534,7 @@ export async function fetchVideoInfo(url: string, attempt = 0, referer?: string)
                 reject(new Error('No videos found'))
                 return
               }
-              infoCache.set(url, videos)
+              infoCache.set(cacheKey, videos)
               resolve(videos)
             } catch (e: any) {
               console.error('[info] parse error:', e?.message)
@@ -533,10 +546,19 @@ export async function fetchVideoInfo(url: string, attempt = 0, referer?: string)
             settled = true
             clearTimeout(timeout)
             console.error('[info] extract failed (attempt ' + (attempt + 1) + '):', message.slice(0, 300))
+            // Escalate once to the fallback proxy pool on upstream 429/bot-block
+            if (!triedFallbackProxy && UPSTREAM_BLOCK_RE.test(message)) {
+              const fb = pickFallbackProxy(proxy)
+              if (fb) {
+                console.log(`[info] upstream blocked — retrying via fallback proxy ${redactProxyUrl(fb)}`)
+                fetchVideoInfo(url, attempt, referer, fb, true).then(resolve).catch(reject)
+                return
+              }
+            }
             if (attempt < MAX_RETRIES && isRetryable(message)) {
               console.log(`[info] Retrying (${attempt + 2}/${MAX_RETRIES + 1})...`)
               setTimeout(() => {
-                fetchVideoInfo(url, attempt + 1, referer).then(resolve).catch(reject)
+                fetchVideoInfo(url, attempt + 1, referer, overrideProxy, triedFallbackProxy).then(resolve).catch(reject)
               }, RETRY_DELAY_MS * (attempt + 1))
               return
             }
@@ -891,26 +913,28 @@ export function startDownload(id: string, url: string, formatId?: string, title?
   const proxyBypassed = !!hostname && bypassHosts.some(h => hostname === h || hostname.endsWith('.' + h))
   const proxy = process.env.PROXY_URL && !proxyBypassed ? process.env.PROXY_URL : undefined
 
-  function attemptDownload(attempt: number, useFallbackFormat: boolean = false) {
+  function attemptDownload(
+    attempt: number,
+    useFallbackFormat: boolean = false,
+    overrideProxy?: string,
+    triedFallbackProxy: boolean = false,
+  ) {
     if (job.cancelled) return
     job.percent = 0
     job.eta = ''
     let lastError = ''
-    // YouTube's format manifest rotates between metadata fetch + download
-    // start, so the formatId the phone selected (e.g. "137+bestaudio") may
-    // already be invalid. On "Requested format is not available", retry
-    // once with a resilient best-available chain.
     const fallbackFmt = "bv*[vcodec~='^(avc|h264)']+ba/b[vcodec~='^(avc|h264)']/bv*+ba/b"
     const activeFormat = useFallbackFormat ? fallbackFmt : (formatId || defaultFmt)
+    const activeProxy = overrideProxy ?? proxy
 
     job.debugInfo = {
       url,
       format: activeFormat,
-      proxy,
+      proxy: redactProxyUrl(activeProxy),
       cookies: false,
       attempts: attempt + 1,
     }
-    console.log(`[downloads] job ${id} attempt ${attempt + 1}/${MAX_RETRIES + 1} → format="${activeFormat}" proxy=${proxy ? 'configured' : 'none'} host=${hostname}`)
+    console.log(`[downloads] job ${id} attempt ${attempt + 1}/${MAX_RETRIES + 1} → format="${activeFormat}" proxy=${redactProxyUrl(activeProxy)} host=${hostname}`)
 
     let lastProgressAt = Date.now()
     const STALL_TIMEOUT_MS = 90 * 1000
@@ -933,6 +957,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
         job.error = 'Download stalled (no progress for 90s). Please try again or pick a lower quality.'
         if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
         console.error(`[downloads] job ${id} stalled after 90s host=${hostname} pct=${job.percent}%`)
+        ipConcurrency.release(id)
         notify(job, { type: 'error', message: job.error })
         cleanupJobFiles(id)
       }
@@ -952,7 +977,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
           url,
           format: activeFormat,
           outtmpl: path.join(TEMP_DIR, `${id}_%(title).80B.%(ext)s`),
-          proxy,
+          proxy: activeProxy,
           playlist_items: (!twitter || playlistIndex === undefined) ? undefined : playlistIndex,
           no_playlist: !twitter,
           audio_only: audioOnly,
@@ -988,6 +1013,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
               job.status = 'error'
               job.finishedAt = Date.now()
               job.error = 'No file returned by extractor.'
+              ipConcurrency.release(id)
               notify(job, { type: 'error', message: job.error })
               return
             }
@@ -998,6 +1024,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
                 job.status = 'error'
                 job.finishedAt = Date.now()
                 job.error = 'Upstream returned an empty or incomplete file. Please try again.'
+                ipConcurrency.release(id)
                 notify(job, { type: 'error', message: job.error })
                 return
               }
@@ -1008,6 +1035,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
             const isVideo = !audioOnly
 
             const runDone = () => {
+              ipConcurrency.release(id)
               if (job.cancelled) return
               job.status = 'done'
               job.percent = 100
@@ -1053,22 +1081,33 @@ export function startDownload(id: string, url: string, formatId?: string, title?
             job.traceback = traceback
             if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
             console.error(`[downloads] job ${id} error (attempt ${attempt + 1}): ${message.slice(0, 300)}`)
+            if (!triedFallbackProxy && UPSTREAM_BLOCK_RE.test(message)) {
+              const fb = pickFallbackProxy(activeProxy)
+              if (fb) {
+                console.log(`[downloads] job ${id} upstream blocked — retrying via fallback proxy ${redactProxyUrl(fb)}`)
+                job.speed = 'Retrying via alternate route...'
+                notify(job, { type: 'status', message: job.speed })
+                setTimeout(() => attemptDownload(attempt, useFallbackFormat, fb, true), 200)
+                return
+              }
+            }
             if (!useFallbackFormat && /Requested format is not available/i.test(message)) {
               console.log(`[ytdlp-pool] Format "${activeFormat}" stale, retrying with H.264-preferred fallback`)
               job.speed = 'Format rotated, retrying...'
               notify(job, { type: 'status', message: job.speed })
-              setTimeout(() => attemptDownload(attempt, true), 200)
+              setTimeout(() => attemptDownload(attempt, true, overrideProxy, triedFallbackProxy), 200)
               return
             }
             if (attempt < MAX_RETRIES && isRetryable(message)) {
               const nextAttempt = attempt + 1
               console.log(`[ytdlp-pool] Retrying (${nextAttempt + 1}/${MAX_RETRIES + 1}): ${message.slice(0, 120)}`)
               notify(job, { type: 'retry', attempt: nextAttempt + 1, maxRetries: MAX_RETRIES + 1 })
-              setTimeout(() => attemptDownload(nextAttempt), RETRY_DELAY_MS * (nextAttempt))
+              setTimeout(() => attemptDownload(nextAttempt, useFallbackFormat, overrideProxy, triedFallbackProxy), RETRY_DELAY_MS * (nextAttempt))
             } else {
               job.status = 'error'
               job.finishedAt = Date.now()
               job.error = sanitizePublicError(lastError || 'Download failed')
+              ipConcurrency.release(id)
               notify(job, { type: 'error', message: job.error })
               cleanupJobFiles(id)
             }
@@ -1078,6 +1117,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
     } catch (err) {
       clearInterval(stallTimer)
       if (job.stallTimer === stallTimer) job.stallTimer = undefined
+      ipConcurrency.release(id)
       downloads.delete(id)
       throw err
     }
@@ -1152,7 +1192,8 @@ export function cancelDownload(id: string) {
   job.srt = undefined
   notify(job, { type: 'error', message: 'Cancelled' })
 
-  // 4. Remove from the downloads Map so /api/file/:id returns 404 for it
+  // 4. Remove from the downloads Map and release per-IP concurrency slot
+  ipConcurrency.release(id)
   downloads.delete(id)
   console.log(`[cancel] Killed job ${id} + deleted file`)
 }

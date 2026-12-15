@@ -11,6 +11,7 @@ import {
   validatePublicUrl,
 } from '@/lib/security'
 import { fetchValidatedMediaStream, StreamProxyError } from '@/lib/stream-proxy'
+import { clientIpFrom, streamLimiter } from '@/lib/rate-limit'
 
 export const dynamic = 'force-dynamic'
 
@@ -28,6 +29,13 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
   }
   const cors = corsHeadersFor(origin, 'GET, OPTIONS')
+  const rl = streamLimiter.check(clientIpFrom(req))
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: 'Too many stream requests. Please wait a moment.' },
+      { status: 429, headers: { ...cors, 'Retry-After': String(rl.retryAfterSec) } },
+    )
+  }
 
   const checkedUrl = await validatePublicUrl(req.nextUrl.searchParams.get('url'))
   if (!checkedUrl.ok) {

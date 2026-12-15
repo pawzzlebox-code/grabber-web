@@ -21,6 +21,8 @@ import sys
 import os
 import json
 import traceback
+import ipaddress
+import secrets
 
 # Force UTF-8 to match the previous CLI env vars
 os.environ.setdefault('PYTHONUTF8', '1')
@@ -110,6 +112,36 @@ def make_post_hook(ctx):
 
 DEFAULT_MAX_FILESIZE = int(os.environ.get('MAX_FILESIZE_BYTES', str(500 * 1024 * 1024)))
 DEFAULT_MAX_DURATION = int(os.environ.get('MAX_DURATION_SEC', '2700'))
+
+
+def pick_source_address(prefix_str=None):
+    """Pick a random IPv6 address from IPV6_ROTATE_PREFIX (e.g. a routed /64).
+
+    Lets the server bind a fresh source IPv6 per extraction/download when
+    hosted on a VPS with a routed /64 subnet (ip -6 route add local <prefix>
+    dev lo + net.ipv6.ip_nonlocal_bind=1), drastically reducing upstream 429s.
+    Returns None when unconfigured or invalid.
+    """
+    raw = (prefix_str if prefix_str is not None else os.environ.get('IPV6_ROTATE_PREFIX', '')).strip()
+    if not raw:
+        return None
+    try:
+        net = ipaddress.IPv6Network(raw, strict=False)
+        host_bits = 128 - net.prefixlen
+        if host_bits <= 0:
+            return str(net.network_address)
+        host = secrets.randbits(host_bits) or 1
+        return str(ipaddress.IPv6Address(int(net.network_address) | host))
+    except Exception:
+        return None
+
+
+def build_extractor_args(pot_base_url=None):
+    """Configure bgutil-ytdlp-pot-provider when BGUTIL_POT_BASE_URL is set."""
+    base = (pot_base_url if pot_base_url is not None else os.environ.get('BGUTIL_POT_BASE_URL', '')).strip()
+    if not base:
+        return {}
+    return {'youtubepot-bgutilhttp': {'base_url': [base]}}
 
 
 def make_match_filter(max_duration):
@@ -209,6 +241,13 @@ def run_download(cmd):
         opts['playlist_items'] = str(cmd['playlist_items'])
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
+    else:
+        src_ip = pick_source_address()
+        if src_ip:
+            opts['source_address'] = src_ip
+    ext_args = build_extractor_args()
+    if ext_args:
+        opts['extractor_args'] = ext_args
     # Direct media links (.m3u8/.mp4 pasted straight in) usually sit behind a
     # CDN that only answers requests carrying the referring page's headers.
     # A browser sends those automatically; a server fetch has to be told.
@@ -277,6 +316,13 @@ def run_extract_info(cmd):
         opts['impersonate'] = impersonate
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
+    else:
+        src_ip = pick_source_address()
+        if src_ip:
+            opts['source_address'] = src_ip
+    ext_args = build_extractor_args()
+    if ext_args:
+        opts['extractor_args'] = ext_args
     hdrs = build_http_headers(cmd)
     if hdrs:
         opts['http_headers'] = hdrs

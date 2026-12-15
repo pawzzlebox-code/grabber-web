@@ -1,0 +1,143 @@
+// Cloudflare Turnstile verification + signed short-lived session cookie.
+//
+// When TURNSTILE_SECRET_KEY is unset (local dev), verification is a no-op so
+// developers aren't blocked. When set in production, protected API routes
+// accept EITHER:
+//   1. A valid HMAC-signed `grabber_verified` HttpOnly session cookie (issued
+//      by POST /api/verify or inline on first verified request), OR
+//   2. A fresh `x-turnstile-token` header verified with Cloudflare Siteverify.
+
+import crypto from 'crypto'
+import type { NextRequest } from 'next/server'
+
+export const TURNSTILE_COOKIE_NAME = 'grabber_verified'
+const SESSION_TTL_SEC = parseInt(process.env.TURNSTILE_SESSION_TTL_SEC || '1800', 10) // 30 min
+const SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+
+// Ephemeral fallback signing secret if TURNSTILE_SESSION_SECRET isn't explicitly set.
+const FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString('hex')
+
+export function isTurnstileEnabled(): boolean {
+  return !!(process.env.TURNSTILE_SECRET_KEY || '').trim()
+}
+
+function sessionSecret(): string {
+  return (process.env.TURNSTILE_SESSION_SECRET || process.env.TURNSTILE_SECRET_KEY || FALLBACK_SESSION_SECRET).trim()
+}
+
+function signPayload(payload: string): string {
+  return crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url')
+}
+
+/** Mint an HMAC-signed token bound to expiry + hashed client IP. */
+export function mintSessionToken(ip: string, nowSec = Math.floor(Date.now() / 1000)): string {
+  const exp = nowSec + SESSION_TTL_SEC
+  const ipHash = crypto.createHash('sha256').update(ip).digest('base64url').slice(0, 16)
+  const payload = `${exp}.${ipHash}`
+  const sig = signPayload(payload)
+  return `${payload}.${sig}`
+}
+
+export function verifySessionToken(
+  token: string | undefined | null,
+  ip: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!token) return false
+  const parts = token.split('.')
+  if (parts.length !== 3) return false
+  const [expStr, ipHash, sig] = parts
+  const exp = parseInt(expStr, 10)
+  if (!Number.isFinite(exp) || exp <= nowSec) return false
+
+  const expectedIpHash = crypto.createHash('sha256').update(ip).digest('base64url').slice(0, 16)
+  if (ipHash !== expectedIpHash) return false
+
+  const expectedSig = signPayload(`${expStr}.${ipHash}`)
+  const a = Buffer.from(sig, 'utf-8')
+  const b = Buffer.from(expectedSig, 'utf-8')
+  if (a.length !== b.length) return false
+  return crypto.timingSafeEqual(a, b)
+}
+
+export function buildSessionSetCookie(ip: string): string {
+  const token = mintSessionToken(ip)
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : ''
+  return `${TURNSTILE_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}${secure}`
+}
+
+function readCookie(cookieHeader: string | null, name: string): string | undefined {
+  if (!cookieHeader) return undefined
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() === name) {
+      return part.slice(eq + 1).trim()
+    }
+  }
+  return undefined
+}
+
+export async function verifyTurnstileToken(
+  token: string,
+  ip: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; error?: string }> {
+  const secret = (process.env.TURNSTILE_SECRET_KEY || '').trim()
+  if (!secret) return { ok: true }
+  if (!token || !token.trim()) return { ok: false, error: 'Verification required.' }
+
+  try {
+    const form = new URLSearchParams()
+    form.set('secret', secret)
+    form.set('response', token.trim())
+    if (ip) form.set('remoteip', ip)
+
+    const res = await fetchImpl(SITEVERIFY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    })
+    if (!res.ok) {
+      return { ok: false, error: 'Verification service unavailable. Please retry.' }
+    }
+    const data = (await res.json()) as { success?: boolean }
+    if (data.success) return { ok: true }
+    return { ok: false, error: 'Bot verification failed. Please reload and try again.' }
+  } catch {
+    return { ok: false, error: 'Verification check failed. Please retry.' }
+  }
+}
+
+export interface TurnstileCheckResult {
+  ok: boolean
+  error?: string
+  setCookie?: string
+}
+
+/**
+ * Enforce Turnstile on a protected API request when TURNSTILE_SECRET_KEY is set.
+ * Accepts an existing valid session cookie OR a fresh `x-turnstile-token` header.
+ */
+export async function checkTurnstileRequest(
+  req: Pick<NextRequest, 'headers'>,
+  ip: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<TurnstileCheckResult> {
+  if (!isTurnstileEnabled()) return { ok: true }
+
+  const cookieToken = readCookie(req.headers.get('cookie'), TURNSTILE_COOKIE_NAME)
+  if (verifySessionToken(cookieToken, ip)) {
+    return { ok: true }
+  }
+
+  const headerToken = req.headers.get('x-turnstile-token') || ''
+  if (!headerToken) {
+    return { ok: false, error: 'Human verification required. Please refresh the page.' }
+  }
+
+  const verified = await verifyTurnstileToken(headerToken, ip, fetchImpl)
+  if (!verified.ok) return { ok: false, error: verified.error }
+
+  return { ok: true, setCookie: buildSessionSetCookie(ip) }
+}

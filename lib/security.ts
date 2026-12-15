@@ -331,7 +331,8 @@ export function corsHeadersFor(
   return {
     'Access-Control-Allow-Origin': normalized,
     'Access-Control-Allow-Methods': methods,
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, x-turnstile-token',
+    'Access-Control-Allow-Credentials': 'true',
     'Vary': 'Origin',
   }
 }
