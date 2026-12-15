@@ -1,52 +1,72 @@
 #!/bin/sh
-# Daily: keep the droplet's yt-dlp, its YouTube challenge solver and
-# gallery-dl current, then reload the server once nothing is in flight.
+# Daily: keep yt-dlp, yt-dlp-ejs, curl_cffi, bgutil-ytdlp-pot-provider, and
+# gallery-dl current, then gracefully restart once /api/internal/health reports
+# zero active jobs.
 #
-# YouTube changes its player every few weeks. A yt-dlp that can't solve the
-# new player's n challenge is served only storyboard images, which reaches
-# the phone as "Requested format is not available" (seen 2026-12-03 with
-# 2026.08.19). The Bridge already updates the PC's yt-dlp daily
-# (bridge/src/ytdlp-update.ts); this does the same for the server.
+# Supports two deployment modes:
+#   - DEPLOY_MODE=docker (default when docker-compose.public.yml exists):
+#     rebuilds/restarts the `web` container once idle so Python workers pick up
+#     the newest pip packages cleanly.
+#   - DEPLOY_MODE=pm2: upgrades host pip packages in place and runs `pm2 restart grabber`.
 #
-# The long-lived Python workers import yt-dlp once, so an upgrade only takes
-# effect after `pm2 restart grabber`. Jobs live only in memory, so the
-# restart waits (up to 2 hours) for /api/debug to report none.
-#
-# Installed in root's crontab:
-#   0 22 * * * sh /root/grabber-web/scripts/update-extractors.sh >> /var/log/grabber-update.log 2>&1
+# Crontab example (daily at 22:00 UTC):
+#   0 22 * * * DEPLOY_MODE=docker APP_DIR=/opt/grabber-public sh /opt/grabber-public/scripts/update-extractors.sh >> /var/log/grabber-update.log 2>&1
 
 PATH=/usr/local/bin:/usr/bin:/bin
-PKGS="yt-dlp yt-dlp-ejs gallery-dl"
+PKGS="yt-dlp yt-dlp-ejs gallery-dl curl_cffi bgutil-ytdlp-pot-provider"
+APP_DIR="${APP_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+COMPOSE_FILE="${COMPOSE_FILE:-$APP_DIR/docker-compose.public.yml}"
+DEPLOY_MODE="${DEPLOY_MODE:-$([ -f "$COMPOSE_FILE" ] && echo docker || echo pm2)}"
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3000/api/internal/health}"
 
-versions() {
-  pip3 show $PKGS 2>/dev/null | grep -E '^(Name|Version):' | awk '{print $2}' | paste -sd' ' -
-}
+stamp() { date -u +%FT%TZ; }
 
 idle() {
-  curl -s -m 10 localhost:3000/api/internal/health | python3 -c '
+  curl -s -m 10 "$HEALTH_URL" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
 sys.exit(0 if d.get("ok") and d.get("activeVideoJobs") == 0 and d.get("activePhotoJobs") == 0 else 1)
 ' 2>/dev/null
 }
 
-stamp() { date -u +%FT%TZ; }
+wait_until_idle() {
+  i=0
+  while [ $i -lt 24 ]; do
+    if idle; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 300
+  done
+  return 1
+}
+
+if [ "$DEPLOY_MODE" = "docker" ]; then
+  echo "$(stamp) docker mode: rebuilding web image with latest extractors"
+  cd "$APP_DIR" || exit 1
+  docker compose -f "$COMPOSE_FILE" pull bgutil-pot >/dev/null 2>&1 || true
+  docker compose -f "$COMPOSE_FILE" build --no-cache web >/dev/null
+  if wait_until_idle; then
+    docker compose -f "$COMPOSE_FILE" up -d web bgutil-pot >/dev/null
+    echo "$(stamp) recreated web + bgutil-pot containers"
+  else
+    echo "$(stamp) still busy after 2h; new image built and ready for next restart"
+  fi
+  exit 0
+fi
+
+versions() {
+  pip3 show $PKGS 2>/dev/null | grep -E '^(Name|Version):' | awk '{print $2}' | paste -sd' ' -
+}
 
 before=$(versions)
-# --no-deps: leave the system's requests/urllib3 alone; none of these need
-# newer ones.
 pip3 install -q -U --break-system-packages --no-deps $PKGS 2>&1 | grep -v 'Running pip as'
 after=$(versions)
 echo "$(stamp) $after"
 [ "$before" = "$after" ] && exit 0
 
-i=0
-while [ $i -lt 24 ]; do
-  if idle; then
-    pm2 restart grabber >/dev/null && echo "$(stamp) restarted grabber"
-    exit 0
-  fi
-  i=$((i + 1))
-  sleep 300
-done
-echo "$(stamp) still busy after 2h; the workers pick the update up on the next restart"
+if wait_until_idle; then
+  pm2 restart grabber >/dev/null && echo "$(stamp) restarted grabber"
+else
+  echo "$(stamp) still busy after 2h; workers pick the update up on the next restart"
+fi

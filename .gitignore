@@ -3,3 +3,5 @@ node_modules
 *.tsbuildinfo
 __pycache__/
 *.pyc
+.env.public
+.env.local

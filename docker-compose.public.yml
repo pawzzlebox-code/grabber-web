@@ -1,0 +1,81 @@
+# Grabber Public Production Stack (Stage 5)
+#
+# Services:
+#   - web:        Next.js public app + split yt-dlp/gallery-dl worker pools
+#                 Bound strictly to 127.0.0.1:3000 on the host so internal
+#                 health checks stay loopback-only while Caddy/Cloudflare handles TLS.
+#   - bgutil-pot: YouTube PO token provider sidecar (cookie-less YouTube support)
+#   - caddy:      Reverse proxy with TLS, security headers, and /api/internal/* block
+#
+# Quick start:
+#   cp .env.public.example .env.public
+#   # edit .env.public (PUBLIC_ORIGIN, TURNSTILE_*, etc.)
+#   docker compose -f docker-compose.public.yml up -d --build
+
+services:
+  bgutil-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: grabber-pot
+    restart: unless-stopped
+    init: true
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      - internal
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_TURNSTILE_SITE_KEY: ${NEXT_PUBLIC_TURNSTILE_SITE_KEY:-}
+        NEXT_PUBLIC_DESKTOP_URL: ${NEXT_PUBLIC_DESKTOP_URL:-}
+        NEXT_PUBLIC_SUPPORT_URL: ${NEXT_PUBLIC_SUPPORT_URL:-}
+        NEXT_PUBLIC_DMCA_EMAIL: ${NEXT_PUBLIC_DMCA_EMAIL:-}
+    container_name: grabber-public
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env.public
+    environment:
+      BGUTIL_POT_BASE_URL: http://bgutil-pot:4416
+    ports:
+      # Loopback-only host bind so /api/internal/health is reachable locally
+      # by cron scripts but never directly from the public internet.
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - bgutil-pot
+    mem_limit: 2g
+    pids_limit: 256
+    # Dedicated ephemeral temp storage (wiped cleanly on container recreate)
+    tmpfs:
+      - /tmp:size=3G,mode=1777
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: grabber-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-downloadanyvideo.click}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+    mem_limit: 256m
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
