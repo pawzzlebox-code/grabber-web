@@ -1,15 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getPhotoJob, cancelPhotoJob } from '@/lib/photos'
+import { corsHeadersFor, isAllowedOrigin, sanitizePublicError } from '@/lib/security'
 
 export const dynamic = 'force-dynamic'
 
-export async function GET(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function OPTIONS(req: NextRequest) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return new NextResponse(null, { status: 403 })
+  }
+  return new NextResponse(null, { status: 204, headers: corsHeadersFor(origin, 'GET, DELETE, OPTIONS') })
+}
+
+export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
+  }
+  const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'GET, DELETE, OPTIONS') }
+
   const job = getPhotoJob(params.id)
-  if (!job) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  if (!job) return NextResponse.json({ error: 'Not found' }, { status: 404, headers })
   return NextResponse.json({
     id: job.id,
     status: job.status,
-    error: job.error,
+    error: job.error ? sanitizePublicError(job.error) : undefined,
     author: job.author,
     site: job.site,
     expected: job.expected,
@@ -23,10 +38,16 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
       thumb: !!f.thumbPath,
       poster: !!f.posterPath,
     })),
-  }, { headers: { 'Cache-Control': 'no-store' } })
+  }, { headers })
 }
 
-export async function DELETE(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function DELETE(req: NextRequest, { params }: { params: { id: string } }) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
+  }
+  const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'GET, DELETE, OPTIONS') }
+
   cancelPhotoJob(params.id)
-  return NextResponse.json({ ok: true })
+  return NextResponse.json({ ok: true }, { headers })
 }

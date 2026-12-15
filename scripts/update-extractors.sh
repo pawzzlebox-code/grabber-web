@@ -23,10 +23,10 @@ versions() {
 }
 
 idle() {
-  curl -s -m 10 localhost:3000/api/debug | python3 -c '
+  curl -s -m 10 localhost:3000/api/internal/health | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-sys.exit(0 if d.get("jobCount") == 0 and d.get("photoJobCount") == 0 else 1)
+sys.exit(0 if d.get("ok") and d.get("activeVideoJobs") == 0 and d.get("activePhotoJobs") == 0 else 1)
 ' 2>/dev/null
 }
 

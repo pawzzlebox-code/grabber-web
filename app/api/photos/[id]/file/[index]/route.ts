@@ -1,7 +1,10 @@
-import { NextRequest } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { getPhotoJob } from '@/lib/photos'
+import { corsHeadersFor, isAllowedOrigin } from '@/lib/security'
 import fs from 'fs'
 import path from 'path'
+
+export const dynamic = 'force-dynamic'
 
 function mime(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase()
@@ -14,19 +17,33 @@ function mime(filePath: string): string {
   return m[ext] || 'application/octet-stream'
 }
 
+export async function OPTIONS(req: NextRequest) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return new NextResponse(null, { status: 403 })
+  }
+  return new NextResponse(null, { status: 204, headers: corsHeadersFor(origin, 'GET, OPTIONS') })
+}
+
 // ?v=thumb — the 32px square preview; ?v=poster — a video's frame (both JPEG,
 // made in lib/photos.ts prepareFile). No ?v — the file itself.
 export async function GET(req: NextRequest, { params }: { params: { id: string; index: string } }) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return new Response('Origin not allowed', { status: 403 })
+  }
+  const cors = corsHeadersFor(origin, 'GET, OPTIONS')
+
   const job = getPhotoJob(params.id)
-  if (!job) return new Response('Not found', { status: 404 })
+  if (!job) return new Response('Not found', { status: 404, headers: cors })
   const idx = parseInt(params.index, 10)
   const file = job.files[idx]
-  if (!file) return new Response('File not found', { status: 404 })
+  if (!file) return new Response('File not found', { status: 404, headers: cors })
   const variant = req.nextUrl.searchParams.get('v')
   const filePath = variant === 'thumb' ? file.thumbPath
     : variant === 'poster' ? file.posterPath
     : file.fullPath
-  if (!filePath || !fs.existsSync(filePath)) return new Response('File not found', { status: 404 })
+  if (!filePath || !fs.existsSync(filePath)) return new Response('File not found', { status: 404, headers: cors })
 
   const stat = fs.statSync(filePath)
   const stream = fs.createReadStream(filePath)
@@ -43,8 +60,8 @@ export async function GET(req: NextRequest, { params }: { params: { id: string; 
     headers: {
       'Content-Type': mime(filePath),
       'Content-Length': String(stat.size),
-      // No download header — we want inline so the browser can use the bytes
-      // for navigator.share without forcing a separate save dialog.
+      'Cache-Control': 'no-store',
+      ...cors,
     },
   })
 }

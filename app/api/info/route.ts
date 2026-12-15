@@ -1,19 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { fetchVideoInfo } from '@/lib/downloads'
+import {
+  corsHeadersFor,
+  isAllowedOrigin,
+  sanitizePublicError,
+  validateOptionalReferer,
+  validatePublicUrl,
+} from '@/lib/security'
+
+export const dynamic = 'force-dynamic'
+
+export async function OPTIONS(req: NextRequest) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return new NextResponse(null, { status: 403 })
+  }
+  return new NextResponse(null, { status: 204, headers: corsHeadersFor(origin, 'GET, OPTIONS') })
+}
 
 export async function GET(req: NextRequest) {
-  const url = req.nextUrl.searchParams.get('url')
-  if (!url) {
-    return NextResponse.json({ error: 'Missing url parameter' }, { status: 400 })
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
+  }
+  const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'GET, OPTIONS') }
+
+  const rawUrl = req.nextUrl.searchParams.get('url')
+  const checkedUrl = await validatePublicUrl(rawUrl)
+  if (!checkedUrl.ok) {
+    return NextResponse.json({ error: checkedUrl.error }, { status: 400, headers })
+  }
+
+  const checkedReferer = await validateOptionalReferer(req.nextUrl.searchParams.get('referer'))
+  if (!checkedReferer.ok) {
+    return NextResponse.json({ error: checkedReferer.error }, { status: 400, headers })
   }
 
   try {
-    // Optional Referer for direct media links whose CDN checks it.
-    const referer = req.nextUrl.searchParams.get('referer') || undefined
-    const videos = await fetchVideoInfo(url, 0, false, referer)
-    // Return { videos: [...] } for multi-video support
-    return NextResponse.json({ videos })
+    const videos = await fetchVideoInfo(checkedUrl.url, 0, checkedReferer.referer)
+    return NextResponse.json({ videos }, { headers })
   } catch (err: any) {
-    return NextResponse.json({ error: err.message || 'Failed to fetch info' }, { status: 500 })
+    return NextResponse.json({ error: sanitizePublicError(err) }, { status: 500, headers })
   }
 }

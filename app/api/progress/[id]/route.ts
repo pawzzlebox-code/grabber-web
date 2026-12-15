@@ -1,24 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getDownload } from '@/lib/downloads'
+import { corsHeadersFor, isAllowedOrigin, sanitizePublicError } from '@/lib/security'
 import fs from 'fs'
 
 export const dynamic = 'force-dynamic'
 
-// Polling endpoint — returns current job state as plain JSON.
-// We use polling instead of SSE because Cloudflare free tunnel
-// (trycloudflare.com) buffers streaming responses and drops SSE events.
-export async function GET(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function OPTIONS(req: NextRequest) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return new NextResponse(null, { status: 403 })
+  }
+  return new NextResponse(null, { status: 204, headers: corsHeadersFor(origin, 'GET, OPTIONS') })
+}
+
+// Polling endpoint — returns sanitized job state as plain JSON.
+// Never exposes raw server command logs, internal paths, or tracebacks.
+export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
+  const origin = req.headers.get('origin')
+  if (!isAllowedOrigin(origin)) {
+    return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
+  }
+  const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'GET, OPTIONS') }
+
   const job = getDownload(params.id)
   if (!job) {
-    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers })
   }
 
-  const logsSinceParam = _req.nextUrl.searchParams.get('logsSince')
-  const logsSince = logsSinceParam ? parseInt(logsSinceParam) : 0
-  const newLogs = job.logs.slice(logsSince)
-
-  // Stat the on-disk file once download is done so the client can decide
-  // whether to share-to-Photos (small) or stream-to-Files (large).
   let fileSize: number | undefined
   if (job.status === 'done' && job.filePath) {
     try { fileSize = fs.statSync(job.filePath).size } catch {}
@@ -34,11 +42,7 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
     fileName: job.fileName,
     fileSize,
     sourceCodec: job.sourceCodec,
-    error: job.error,
-    logs: newLogs,
-    logsTotal: job.logs.length,
+    error: job.error ? sanitizePublicError(job.error) : undefined,
     srt: job.srt,
-  }, {
-    headers: { 'Cache-Control': 'no-store' },
-  })
+  }, { headers })
 }

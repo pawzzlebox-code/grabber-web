@@ -2,8 +2,8 @@ import { spawn, ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { dispatchDownload, dispatchExtractInfo, poolStats } from './ytdlp-pool'
-import { registerDownload } from './gallery'
+import { dispatchDownload, dispatchExtractInfo } from './ytdlp-pool'
+import { sanitizePublicError } from './security'
 
 export interface VideoInfo {
   id: string
@@ -69,15 +69,7 @@ export interface DownloadJob {
 const downloads = new Map<string, DownloadJob>()
 const TEMP_DIR = path.join(os.tmpdir(), 'grabber-downloads')
 
-// Cookie file path — written by extension or upload
-const COOKIE_FILE = path.join(TEMP_DIR, 'cookies.txt')
-
-// Minimum free disk to allow a new download. Kept low (100MB) because the
-// droplet baselines at only ~1.5GB free (8.7GB disk, mostly OS + a required
-// 2GB swapfile) and would otherwise block normal downloads. This is just a
-// last-ditch floor to avoid a hard 0-bytes disk (which silently corrupts the
-// cookie file); the per-job cleanup + auto-reclaim do the real work of
-// keeping space available.
+// Minimum free disk to allow a new download.
 const MIN_FREE_BYTES = 100 * 1024 * 1024 // 100 MB
 
 // Returns free bytes on the TEMP_DIR filesystem, or null if it can't tell
@@ -108,14 +100,12 @@ function cleanupJobFiles(id: string) {
   } catch {}
 }
 
-// Bytes used by the downloads temp dir (excluding cookies.txt). Scoped to
-// TEMP_DIR — only counts Grabber's own download files.
+// Bytes used by the downloads temp dir.
 export function downloadsDirBytes(): number {
   let total = 0
   try {
     if (!fs.existsSync(TEMP_DIR)) return 0
     for (const name of fs.readdirSync(TEMP_DIR)) {
-      if (name === 'cookies.txt') continue
       try {
         const st = fs.statSync(path.join(TEMP_DIR, name))
         if (st.isFile()) total += st.size
@@ -136,10 +126,8 @@ export function diskStats(): { totalBytes: number; freeBytes: number } | null {
   return null
 }
 
-// Reclaim disk by deleting everything in TEMP_DIR that ISN'T cookies.txt and
-// ISN'T owned by a currently in-progress download. Completed/errored jobs and
-// orphaned fragments (e.g. from a pm2 restart) get swept immediately. Returns
-// the number of bytes freed. Called by the disk guard before it gives up.
+// Reclaim disk by deleting everything in TEMP_DIR that ISN'T owned by a
+// currently in-progress download.
 export function reclaimDiskSpace(): number {
   let freed = 0
   try {
@@ -152,7 +140,6 @@ export function reclaimDiskSpace(): number {
       }
     }
     for (const name of fs.readdirSync(TEMP_DIR)) {
-      if (name === 'cookies.txt') continue
       if (activePrefixes.some(p => name.startsWith(p))) continue
       const full = path.join(TEMP_DIR, name)
       try {
@@ -170,50 +157,6 @@ export function reclaimDiskSpace(): number {
   } catch {}
   return freed
 }
-
-function cookieArgs(): string[] {
-  if (!fs.existsSync(COOKIE_FILE)) return []
-  // Defensive: yt-dlp rejects an empty file or one missing the Netscape
-  // header with 'does not look like a Netscape format cookies file' and
-  // aborts the whole job. Validate before passing the flag so a broken
-  // sync doesn't break unrelated downloads.
-  try {
-    const stat = fs.statSync(COOKIE_FILE)
-    if (stat.size === 0) return []
-    const head = fs.readFileSync(COOKIE_FILE, { encoding: 'utf-8', flag: 'r' }).slice(0, 60)
-    if (!/Netscape HTTP Cookie File/i.test(head)) return []
-  } catch { return [] }
-  return ['--cookies', COOKIE_FILE]
-}
-
-function isInstagramUrl(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.replace(/^www\./, '')
-    return host === 'instagram.com' || host.endsWith('.instagram.com')
-  } catch { return false }
-}
-
-// Instagram rejects requests carrying a session cookie with HTTP 400 /
-// "empty media response" when they come from a datacenter IP — the
-// logged-in API path gets flagged while the anonymous one sails through
-// (verified: same reel 400s with cookies, extracts fine without, across
-// UA and proxy variations). Public posts/reels therefore go WITHOUT
-// cookies; only stories/highlights genuinely require the login. When an
-// anonymous attempt hits a login wall (private/limited posts), callers
-// escalate once with the cookie file — see IG_COOKIE_RESCUE users.
-function cookieFileFor(url: string): string | undefined {
-  if (cookieArgs().length === 0) return undefined
-  if (isInstagramUrl(url)) {
-    const needsLogin = /\/(stories|highlights|direct)\//i.test(new URL(url).pathname)
-    return needsLogin ? COOKIE_FILE : undefined
-  }
-  return COOKIE_FILE
-}
-
-// Anonymous-Instagram failures where retrying with the login is worth it:
-// login walls, "empty media response" (IG's opaque catch-all for gated
-// content), availability errors, and rate-limits.
-const IG_COOKIE_RESCUE = /empty media|log.?in|available|400|rate.?limit|checkpoint/i
 
 function proxyArgs(url?: string): string[] {
   const proxy = process.env.PROXY_URL
@@ -240,41 +183,6 @@ function proxyArgs(url?: string): string[] {
   return ['--proxy', proxy]
 }
 
-export function getCookieStatus(): { exists: boolean; lines: number; domains: string[]; lastModified?: string } {
-  if (!fs.existsSync(COOKIE_FILE)) return { exists: false, lines: 0, domains: [] }
-  const content = fs.readFileSync(COOKIE_FILE, 'utf-8')
-  const lines = content.split('\n').filter(l => l.trim() && !l.startsWith('#'))
-  const domains = [...new Set(lines.map(l => l.split('\t')[0]).filter(Boolean))]
-  const stat = fs.statSync(COOKIE_FILE)
-  return { exists: true, lines: lines.length, domains, lastModified: stat.mtime.toISOString() }
-}
-
-export function saveCookies(cookiesTxt: string) {
-  if (!fs.existsSync(TEMP_DIR)) {
-    fs.mkdirSync(TEMP_DIR, { recursive: true })
-  }
-  // Merge with existing cookies instead of overwriting
-  const existingCookies = new Map<string, string>()
-  if (fs.existsSync(COOKIE_FILE)) {
-    for (const line of fs.readFileSync(COOKIE_FILE, 'utf-8').split('\n')) {
-      if (line.startsWith('#') || !line.trim()) continue
-      const parts = line.split('\t')
-      if (parts.length >= 7) {
-        existingCookies.set(`${parts[0]}|${parts[5]}|${parts[2]}`, line)
-      }
-    }
-  }
-  for (const line of cookiesTxt.split('\n')) {
-    if (line.startsWith('#') || !line.trim()) continue
-    const parts = line.split('\t')
-    if (parts.length >= 7) {
-      existingCookies.set(`${parts[0]}|${parts[5]}|${parts[2]}`, line)
-    }
-  }
-  const merged = '# Netscape HTTP Cookie File\n' + Array.from(existingCookies.values()).join('\n') + '\n'
-  fs.writeFileSync(COOKIE_FILE, merged, 'utf-8')
-}
-
 // Ensure temp dir exists
 if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true })
@@ -294,15 +202,8 @@ setInterval(() => {
   }
 }, 10 * 60 * 1000)
 
-// Disk-based orphan sweeper. The in-memory sweeper above only knows about
-// jobs in the current process's `downloads` Map — pm2 restarts wipe it,
-// leaving any in-flight files as permanent orphans. This walks TEMP_DIR
-// every 10 min and deletes files older than 60 min regardless of Map
-// state, preserving cookies.txt and any in-progress downloads.
-// Raised from 60 min to match the gallery's 24h retention: a finished
-// download now stays browsable (and shareable) for a day, so the sweeper
-// must not delete it out from under the gallery index. Files promoted to a
-// public share are moved into ~/.grabber-gallery entirely, out of reach here.
+// Disk-based orphan sweeper. Walks TEMP_DIR and deletes old files regardless
+// of in-memory Map state. Retention tightening happens in Stage 2.
 const ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000
 setInterval(() => {
   if (!fs.existsSync(TEMP_DIR)) return
@@ -310,7 +211,6 @@ setInterval(() => {
   try { entries = fs.readdirSync(TEMP_DIR) } catch { return }
   const now = Date.now()
   for (const name of entries) {
-    if (name === 'cookies.txt') continue
     const full = path.join(TEMP_DIR, name)
     let stat: fs.Stats
     try { stat = fs.statSync(full) } catch { continue }
@@ -350,61 +250,15 @@ export function getAllDownloads(): DownloadJob[] {
   return Array.from(downloads.values()).map(({ process, listeners, ...rest }) => rest as any)
 }
 
-// Full diagnostic snapshot — dumped to the server terminal (and returned to
-// the client) when the user taps the Build number. Captures everything needed
-// to diagnose a geo-block / stall / format failure without SSHing in.
-export function getDebugSnapshot() {
-  const now = Date.now()
-  const jobs = Array.from(downloads.values()).map((j) => ({
-    id: j.id,
-    url: j.url,
-    status: j.status,
-    percent: j.percent,
-    speed: j.speed,
-    totalSize: j.totalSize,
-    error: j.error,
-    ageSec: Math.round((now - j.createdAt) / 1000),
-    debugInfo: j.debugInfo,
-    traceback: j.traceback,
-    recentLogs: j.logs.slice(-25),
-  }))
-  return {
-    serverTime: new Date(now).toISOString(),
-    env: {
-      proxyUrl: process.env.PROXY_URL || null,
-      ytdlpPoolSize: process.env.YTDLP_POOL_SIZE || '2 (default)',
-      groqConfigured: !!process.env.GROQ_API_KEY,
-    },
-    pool: poolStats(),
-    disk: diskStats(),
-    jobCount: jobs.length,
-    jobs,
+/** Active (in-flight) video jobs, for internal loopback idle checks. */
+export function activeDownloadCount(): number {
+  let active = 0
+  for (const j of downloads.values()) {
+    if (j.status === 'pending' || j.status === 'downloading' || j.status === 'converting' || j.status === 'subtitling') {
+      active++
+    }
   }
-}
-
-// Pretty-print the snapshot to stdout so it lands in `pm2 logs` / the terminal
-// running the server. Called by the /api/debug route on a Build-number tap.
-export function dumpDebugToTerminal(): ReturnType<typeof getDebugSnapshot> {
-  const snap = getDebugSnapshot()
-  console.error('\n[debug] ████████ BUILD-TAP DIAGNOSTIC DUMP ████████')
-  console.error(`[debug] time=${snap.serverTime}  proxy=${snap.env.proxyUrl || 'NONE'}  pool=${JSON.stringify(snap.pool)}`)
-  if (snap.disk) {
-    console.error(`[debug] disk: ${(snap.disk.freeBytes / 1e9).toFixed(2)}GB free of ${(snap.disk.totalBytes / 1e9).toFixed(2)}GB`)
-  }
-  if (snap.jobs.length === 0) {
-    console.error('[debug] no jobs in registry (nothing downloaded recently)')
-  }
-  for (const j of snap.jobs) {
-    console.error(`\n[debug] ── job ${j.id} ──`)
-    console.error(`[debug]   url=${j.url}`)
-    console.error(`[debug]   status=${j.status} percent=${j.percent}% size=${j.totalSize || '?'} age=${j.ageSec}s`)
-    console.error(`[debug]   format=${j.debugInfo?.format || '?'} proxy=${j.debugInfo?.proxy || 'NONE'} cookies=${j.debugInfo?.cookies ? 'yes' : 'no'} attempts=${j.debugInfo?.attempts ?? '?'}`)
-    if (j.error) console.error(`[debug]   error=${j.error}`)
-    if (j.traceback) console.error(`[debug]   traceback:\n${j.traceback}`)
-    if (j.recentLogs.length) console.error(`[debug]   recentLogs:\n${j.recentLogs.join('\n')}`)
-  }
-  console.error('[debug] ████████ END DIAGNOSTIC DUMP ████████\n')
-  return snap
+  return active
 }
 
 function notify(job: DownloadJob, data: any) {
@@ -541,7 +395,7 @@ function buildVideoInfo(json: any, twitter: boolean, fallbackUrl: string, index?
   }
 }
 
-export async function fetchVideoInfo(url: string, attempt = 0, forceCookies = false, referer?: string): Promise<VideoInfo[]> {
+export async function fetchVideoInfo(url: string, attempt = 0, referer?: string): Promise<VideoInfo[]> {
   if (isChannelOrPlaylist(url)) {
     throw new Error('Channel and playlist URLs are not supported. Please paste a link to a specific video.')
   }
@@ -553,11 +407,8 @@ export async function fetchVideoInfo(url: string, attempt = 0, forceCookies = fa
   }
 
   const twitter = isTwitterUrl(url)
-  // Reuse the same proxy/cookie resolution as downloads; convert the CLI-arg
-  // helpers into the raw values the worker command expects.
   const proxyA = proxyArgs(url)
   const proxy = proxyA.length ? proxyA[1] : undefined
-  const cookies = forceCookies && cookieArgs().length ? COOKIE_FILE : cookieFileFor(url)
 
   return new Promise((resolve, reject) => {
     const jobId = `info-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
@@ -571,7 +422,7 @@ export async function fetchVideoInfo(url: string, attempt = 0, forceCookies = fa
     }, 30000)
 
     const cancel = dispatchExtractInfo(
-      { job_id: jobId, url, proxy, cookies, no_playlist: !twitter, referer },
+      { job_id: jobId, url, proxy, no_playlist: !twitter, referer },
       {
         onInfo: (info) => {
           if (settled) return
@@ -600,23 +451,14 @@ export async function fetchVideoInfo(url: string, attempt = 0, forceCookies = fa
           settled = true
           clearTimeout(timeout)
           console.error('[info] extract failed (attempt ' + (attempt + 1) + '):', message.slice(0, 300))
-          // Anonymous Instagram fetch hit a login wall — escalate once to
-          // the cookie file before burning normal retry slots.
-          if (!forceCookies && !cookies && isInstagramUrl(url) && cookieArgs().length > 0 && IG_COOKIE_RESCUE.test(message)) {
-            console.log('[info] Instagram anonymous fetch blocked — retrying with login cookies')
-            fetchVideoInfo(url, attempt, true, referer).then(resolve).catch(reject)
-            return
-          }
           if (attempt < MAX_RETRIES && isRetryable(message)) {
             console.log(`[info] Retrying (${attempt + 2}/${MAX_RETRIES + 1})...`)
             setTimeout(() => {
-              fetchVideoInfo(url, attempt + 1, forceCookies, referer).then(resolve).catch(reject)
+              fetchVideoInfo(url, attempt + 1, referer).then(resolve).catch(reject)
             }, RETRY_DELAY_MS * (attempt + 1))
             return
           }
-          const errorLine = message.split('\n').filter(l => l.includes('ERROR')).pop()
-            || message.trim().split('\n').pop() || ''
-          reject(new Error(errorLine.trim() || 'Failed to fetch video info'))
+          reject(new Error(sanitizePublicError(message)))
         },
       },
     )
@@ -914,318 +756,10 @@ async function convertToVertical(job: DownloadJob, onComplete: () => void): Prom
   })
 }
 
-// Convert Groq verbose_json segments to SRT format
-function segmentsToSrt(segments: Array<{ start: number; end: number; text: string }>): string {
-  const fmt = (sec: number): string => {
-    const ms = Math.floor((sec % 1) * 1000)
-    const s = Math.floor(sec) % 60
-    const m = Math.floor(sec / 60) % 60
-    const h = Math.floor(sec / 3600)
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`
-  }
-  return segments.map((seg, i) =>
-    `${i + 1}\n${fmt(seg.start)} --> ${fmt(seg.end)}\n${seg.text.trim()}\n`
-  ).join('\n')
-}
-
-async function burnSubtitlesFn(job: DownloadJob, onComplete: () => void): Promise<void> {
-  const inputPath = job.filePath!
-  const audioPath = path.join(TEMP_DIR, `${job.id}_audio.mp3`)
-  const srtPath = path.join(TEMP_DIR, `${job.id}_subs.srt`)
-  const outputPath = inputPath.replace(/\.[^.]+$/, '_subbed.mp4')
-
-  function log(msg: string) {
-    console.log('[subs]', msg)
-    notify(job, { type: 'log', message: msg })
-  }
-
-  function cleanup() {
-    try { if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath) } catch {}
-    try { if (fs.existsSync(srtPath)) fs.unlinkSync(srtPath) } catch {}
-  }
-
-  const GROQ_API_KEY = process.env.GROQ_API_KEY
-  if (!GROQ_API_KEY) {
-    log('GROQ_API_KEY not set — skipping subtitle burn')
-    onComplete()
-    return
-  }
-
-  // Serialize ffmpeg operations across all concurrent jobs
-  log('Waiting for ffmpeg slot...')
-  await acquireFfmpegSlot()
-  log('Got ffmpeg slot')
-
-  const originalOnComplete = onComplete
-  const finish = () => {
-    releaseFfmpegSlot()
-    originalOnComplete()
-  }
-
-  try {
-    // Step 1: Extract audio as MP3
-    job.status = 'subtitling' as any
-    notify(job, { type: 'subtitling', percent: 5, message: 'Extracting audio...' })
-    log(`Extracting audio to ${audioPath}`)
-
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', [
-        '-i', inputPath,
-        '-vn',
-        '-ar', '16000',
-        '-ac', '1',
-        '-b:a', '64k',
-        '-y', audioPath,
-      ])
-      let err = ''
-      proc.stderr.on('data', (d: Buffer) => { err += d.toString() })
-      proc.on('error', (e) => reject(new Error(`ffmpeg spawn: ${e.message}`)))
-      proc.on('close', (code) => {
-        if (code === 0 && fs.existsSync(audioPath)) resolve()
-        else reject(new Error(`ffmpeg exit ${code}: ${err.slice(-300)}`))
-      })
-    })
-
-    const audioSize = fs.statSync(audioPath).size
-    log(`Audio extracted: ${(audioSize / 1024 / 1024).toFixed(2)} MB`)
-
-    if (audioSize > 20 * 1024 * 1024) {
-      log('Audio exceeds 20 MB — too large for Groq free tier, skipping')
-      cleanup()
-      finish()
-      return
-    }
-
-    // Step 2: Upload to Groq translations endpoint
-    notify(job, { type: 'subtitling', percent: 25, message: 'Transcribing with Whisper...' })
-    log('Calling Groq /audio/translations...')
-
-    const audioBuffer = fs.readFileSync(audioPath)
-    const formData = new FormData()
-    formData.append('file', new Blob([audioBuffer], { type: 'audio/mpeg' }), 'audio.mp3')
-    formData.append('model', 'whisper-large-v3')
-    // Groq translations endpoint only supports json/text/verbose_json (not srt)
-    formData.append('response_format', 'verbose_json')
-
-    const t0 = Date.now()
-    const res = await fetch('https://api.groq.com/openai/v1/audio/translations', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${GROQ_API_KEY}` },
-      body: formData,
-    })
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '')
-      log(`Groq error ${res.status}: ${errBody.slice(0, 300)}`)
-      cleanup()
-      finish()
-      return
-    }
-
-    const json = await res.json() as { segments?: Array<{ start: number; end: number; text: string }>, text?: string }
-    const segments = json.segments || []
-    log(`Groq responded in ${Date.now() - t0}ms (${segments.length} segments)`)
-
-    if (!segments.length) {
-      log('No segments returned from Groq — skipping burn')
-      cleanup()
-      finish()
-      return
-    }
-
-    const srtText = segmentsToSrt(segments)
-    fs.writeFileSync(srtPath, srtText, 'utf-8')
-    log(`Wrote ${srtText.length} chars of SRT to ${srtPath}`)
-
-    // Step 3: Burn subtitles into video
-    notify(job, { type: 'subtitling', percent: 50, message: 'Burning subtitles...' })
-    log(`Burning subtitles to ${outputPath}`)
-
-    // Escape the path for the subtitles filter (ffmpeg needs special escaping)
-    // On Linux, forward slashes work fine; need to escape colons in Windows paths
-    const escapedSrt = srtPath.replace(/\\/g, '/').replace(/:/g, '\\:')
-    const vf = `subtitles=${escapedSrt}:force_style='Fontname=Arial,Fontsize=24,Bold=1,PrimaryColour=&Hffffff&,OutlineColour=&H000000&,BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=50'`
-
-    const ffmpegArgs = [
-      '-i', inputPath,
-      '-vf', vf,
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-      '-pix_fmt', 'yuv420p',
-      '-profile:v', 'main', '-level', '4.0',
-      '-c:a', 'copy',
-      '-movflags', '+faststart',
-      '-y',
-      '-progress', 'pipe:1',
-      outputPath,
-    ]
-    log(`Command: ffmpeg ${ffmpegArgs.join(' ')}`)
-
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', ffmpegArgs)
-      job.process = proc
-      job.status = 'subtitling' as any
-      job.percent = 50
-      notify(job, { type: 'subtitling', percent: 50, message: 'Burning subtitles...' })
-
-      proc.stdout.on('data', (data: Buffer) => {
-        const text = data.toString()
-        const timeMatch = text.match(/out_time_ms=(\d+)/)
-        if (timeMatch && job.duration && job.duration > 0) {
-          const currentSec = parseInt(timeMatch[1]) / 1000000
-          // ffmpeg progress maps to 50-99% of subtitle stage (50% was for prep work)
-          const pct = 50 + Math.min(49, Math.round((currentSec / job.duration) * 49))
-          job.percent = pct
-          notify(job, { type: 'subtitling', percent: pct, message: 'Burning subtitles...' })
-        }
-      })
-
-      let stderrBuf = ''
-      proc.stderr.on('data', (d: Buffer) => { stderrBuf += d.toString() })
-
-      proc.on('error', (e) => reject(new Error(`ffmpeg spawn: ${e.message}`)))
-      proc.on('close', (code) => {
-        job.process = undefined
-        const outExists = fs.existsSync(outputPath)
-        log(`ffmpeg exit ${code}, output exists: ${outExists}`)
-        if (code === 0 && outExists) {
-          resolve()
-        } else {
-          log(`STDERR: ${stderrBuf.slice(-500)}`)
-          try { if (outExists) fs.unlinkSync(outputPath) } catch {}
-          reject(new Error(`ffmpeg burn failed (code ${code})`))
-        }
-      })
-    })
-
-    // Success: replace input with burned output
-    try { fs.unlinkSync(inputPath) } catch {}
-    job.filePath = outputPath
-    job.fileName = path.basename(outputPath)
-    log(`Success: ${outputPath}`)
-  } catch (err: any) {
-    log(`Error: ${err?.message || err}`)
-    // Keep original file — fall through to finish()
-  } finally {
-    cleanup()
-    finish()
-  }
-}
-
-// Fast path for instant mode: extract audio, call Groq, store SRT on job.
-// No video re-encoding — the browser will do that via WebCodecs.
-async function generateSubtitlesOnly(job: DownloadJob, onComplete: () => void): Promise<void> {
-  const inputPath = job.filePath!
-  const audioPath = path.join(TEMP_DIR, `${job.id}_audio.mp3`)
-
-  function log(msg: string) {
-    console.log('[srt-only]', msg)
-    notify(job, { type: 'log', message: msg })
-  }
-
-  function cleanup() {
-    try { if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath) } catch {}
-  }
-
-  const GROQ_API_KEY = process.env.GROQ_API_KEY
-  if (!GROQ_API_KEY) {
-    log('GROQ_API_KEY not set — skipping SRT generation')
-    onComplete()
-    return
-  }
-
-  // Reuse the same ffmpeg slot mutex so we don't stack jobs
-  log('Waiting for ffmpeg slot...')
-  await acquireFfmpegSlot()
-  log('Got ffmpeg slot')
-
-  const finish = () => {
-    releaseFfmpegSlot()
-    onComplete()
-  }
-
-  try {
-    // Step 1: Extract audio as small MP3 (fast, not a full re-encode)
-    job.status = 'subtitling' as any
-    job.speed = 'Extracting audio...'
-    notify(job, { type: 'subtitling', percent: 20, message: 'Extracting audio...' })
-    log(`Extracting audio to ${audioPath}`)
-
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', [
-        '-i', inputPath,
-        '-vn',
-        '-ar', '16000',
-        '-ac', '1',
-        '-b:a', '64k',
-        '-y', audioPath,
-      ])
-      let err = ''
-      proc.stderr.on('data', (d: Buffer) => { err += d.toString() })
-      proc.on('error', (e) => reject(new Error(`ffmpeg spawn: ${e.message}`)))
-      proc.on('close', (code) => {
-        if (code === 0 && fs.existsSync(audioPath)) resolve()
-        else reject(new Error(`ffmpeg exit ${code}: ${err.slice(-300)}`))
-      })
-    })
-
-    const audioSize = fs.statSync(audioPath).size
-    log(`Audio extracted: ${(audioSize / 1024 / 1024).toFixed(2)} MB`)
-
-    if (audioSize > 20 * 1024 * 1024) {
-      log('Audio exceeds 20 MB — skipping Groq, instant mode will have no subs')
-      cleanup()
-      finish()
-      return
-    }
-
-    // Step 2: Groq translation -> SRT
-    job.speed = 'Transcribing with Whisper...'
-    notify(job, { type: 'subtitling', percent: 60, message: 'Transcribing with Whisper...' })
-    log('Calling Groq /audio/translations...')
-
-    const audioBuffer = fs.readFileSync(audioPath)
-    const formData = new FormData()
-    formData.append('file', new Blob([audioBuffer], { type: 'audio/mpeg' }), 'audio.mp3')
-    formData.append('model', 'whisper-large-v3')
-    formData.append('response_format', 'verbose_json')
-
-    const t0 = Date.now()
-    const res = await fetch('https://api.groq.com/openai/v1/audio/translations', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${GROQ_API_KEY}` },
-      body: formData,
-    })
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '')
-      log(`Groq error ${res.status}: ${errBody.slice(0, 300)}`)
-      cleanup()
-      finish()
-      return
-    }
-
-    const json = await res.json() as { segments?: Array<{ start: number; end: number; text: string }> }
-    const segments = json.segments || []
-    log(`Groq responded in ${Date.now() - t0}ms (${segments.length} segments)`)
-
-    if (!segments.length) {
-      log('No segments returned — instant mode will have no subs')
-      cleanup()
-      finish()
-      return
-    }
-
-    job.srt = segmentsToSrt(segments)
-    log(`Stored ${job.srt.length} chars of SRT on job`)
-  } catch (err: any) {
-    log(`Error: ${err?.message || err}`)
-  } finally {
-    cleanup()
-    finish()
-  }
-}
-
-export function startDownload(id: string, url: string, formatId?: string, title?: string, thumbnail?: string, playlistIndex?: number, verticalPad?: boolean, duration?: number, burnSubtitles?: boolean, instantMode?: boolean, referer?: string): DownloadJob {
+// Server-side Groq transcription is removed in public mode to avoid exposing
+// API keys/quota. Subtitle burning is handled client-side (BYO .srt upload or
+// local WebCodecs pipeline).
+export function startDownload(id: string, url: string, formatId?: string, title?: string, thumbnail?: string, playlistIndex?: number, verticalPad?: boolean, duration?: number, _burnSubtitles?: boolean, instantMode?: boolean, referer?: string): DownloadJob {
   const job: DownloadJob = {
     id, url,
     title: title || 'Downloading...',
@@ -1239,11 +773,9 @@ export function startDownload(id: string, url: string, formatId?: string, title?
   }
   downloads.set(id, job)
 
-  // Disk guard — if the droplet is nearly full, first auto-reclaim completed
+  // Disk guard — if the server is nearly full, first auto-reclaim completed
   // and orphaned files, then re-check. Only refuse if it's STILL tight after
-  // cleanup (i.e. active downloads alone are filling the disk). Better a
-  // clear error than a download that fills the disk and silently corrupts
-  // cookies.txt.
+  // cleanup (i.e. active downloads alone are filling the disk).
   let freeBytes = freeDiskBytes()
   if (freeBytes !== null && freeBytes < MIN_FREE_BYTES) {
     const reclaimed = reclaimDiskSpace()
@@ -1280,7 +812,6 @@ export function startDownload(id: string, url: string, formatId?: string, title?
   ]
   const proxyBypassed = !!hostname && bypassHosts.some(h => hostname === h || hostname.endsWith('.' + h))
   const proxy = process.env.PROXY_URL && !proxyBypassed ? process.env.PROXY_URL : undefined
-  let cookies = cookieFileFor(url)
 
   function attemptDownload(attempt: number, useFallbackFormat: boolean = false) {
     if (job.cancelled) return
@@ -1294,16 +825,14 @@ export function startDownload(id: string, url: string, formatId?: string, title?
     const fallbackFmt = "bv*[vcodec~='^(avc|h264)']+ba/b[vcodec~='^(avc|h264)']/bv*+ba/b"
     const activeFormat = useFallbackFormat ? fallbackFmt : (formatId || defaultFmt)
 
-    // Stash what we're about to hand yt-dlp so the Build-number debug dump can
-    // answer "did it use the proxy / which format / cookies?" after a failure.
     job.debugInfo = {
       url,
       format: activeFormat,
       proxy,
-      cookies: !!cookies,
+      cookies: false,
       attempts: attempt + 1,
     }
-    console.log(`[debug] job ${id} attempt ${attempt + 1}/${MAX_RETRIES + 1} → format="${activeFormat}" proxy=${proxy || 'none'} cookies=${cookies ? 'yes' : 'no'} url=${url}`)
+    console.log(`[downloads] job ${id} attempt ${attempt + 1}/${MAX_RETRIES + 1} → format="${activeFormat}" proxy=${proxy ? 'configured' : 'none'} host=${hostname}`)
 
     // Stall detector: if no progress event fires within 90s, the stream
     // fetch is almost certainly being throttled/RSTed by YouTube/CDN.
@@ -1319,7 +848,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
           try { cancelFnLocal() } catch {}
         }
         job.status = 'error'
-        job.error = 'Stream stalled (90s no progress) — datacenter IP likely blocked. Turn off Skip Desktop or try a different video.'
+        job.error = 'Download stalled (no progress for 90s). Please try again or pick a lower quality.'
         if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
         console.error(
           `\n[debug] ===== job ${id} STALLED (90s no progress) =====\n` +
@@ -1349,7 +878,6 @@ export function startDownload(id: string, url: string, formatId?: string, title?
         format: activeFormat,
         outtmpl: path.join(TEMP_DIR, `${id}_%(title).80B.%(ext)s`),
         proxy,
-        cookies,
         playlist_items: (!twitter || playlistIndex === undefined) ? undefined : playlistIndex,
         no_playlist: !twitter,
         audio_only: audioOnly,
@@ -1392,7 +920,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
             if (sz < 1024) {
               try { fs.unlinkSync(filepath) } catch {}
               job.status = 'error'
-              job.error = `Server returned a ${sz}-byte file — likely blocked or RSTed mid-stream. Try without Skip Desktop.`
+              job.error = 'Upstream returned an empty or incomplete file. Please try again.'
               notify(job, { type: 'error', message: job.error })
               return
             }
@@ -1405,45 +933,22 @@ export function startDownload(id: string, url: string, formatId?: string, title?
           const runDone = () => {
             job.status = 'done'
             job.percent = 100
-            // Put the finished file in the gallery so it's still there when
-            // you come back later — and can be promoted to a public share
-            // without re-uploading anything.
-            try {
-              registerDownload({
-                id,
-                title: job.title,
-                thumbnail: job.thumbnail,
-                fileName: job.fileName || path.basename(job.filePath || ''),
-                filePath: job.filePath!,
-              })
-            } catch {}
             notify(job, { type: 'done', fileName: job.fileName! })
           }
 
-          // Instant mode: client does ALL re-encoding (pad, subtitle burn,
-          // codec transcode). Server only runs Groq when subtitles are
-          // requested — otherwise hand over the raw downloaded file
-          // untouched. We still probe the codec so /api/progress can tell
+          // Instant mode: client handles re-encoding (pad, codec transcode)
+          // via WebCodecs. We still probe the codec so /api/progress can tell
           // the client whether a WebCodecs re-encode is actually needed.
           if (instantMode && isVideo) {
             probeVideoCodec(job.filePath!).then((codec) => {
               job.sourceCodec = codec
-              if (burnSubtitles) {
-                generateSubtitlesOnly(job, runDone)
-              } else {
-                runDone()
-              }
+              runDone()
             })
             return
           }
 
-          const runBurn = () => {
-            if (burnSubtitles && isVideo) {
-              burnSubtitlesFn(job, runDone)
-            } else if (isVideo && !verticalPad) {
-              // No pad, no subs — verify the codec is iOS-Photos-compatible.
-              // pad/subs paths already re-encode to H.264 via libx264, so
-              // this only matters when nothing else touched the file.
+          const runPost = () => {
+            if (isVideo && !verticalPad) {
               transcodeIfNotIosCompat(job, runDone)
             } else {
               runDone()
@@ -1451,9 +956,9 @@ export function startDownload(id: string, url: string, formatId?: string, title?
           }
 
           if (verticalPad && isVideo) {
-            convertToVertical(job, runBurn)
+            convertToVertical(job, runPost)
           } else {
-            runBurn()
+            runPost()
           }
         },
         onError: (message, traceback) => {
@@ -1463,30 +968,7 @@ export function startDownload(id: string, url: string, formatId?: string, title?
           lastError = message
           job.traceback = traceback
           if (job.debugInfo) job.debugInfo.lastErrorAt = Date.now()
-          // Always dump a structured failure block to the terminal — this is
-          // what the Build-number tap surfaces. Includes the full context so
-          // a geo-block ("HTTP 403", "not available in your country") is
-          // distinguishable from a format/stall/cookie problem.
-          console.error(
-            `\n[debug] ===== job ${id} ERROR (attempt ${attempt + 1}) =====\n` +
-            `  url:     ${url}\n` +
-            `  format:  ${activeFormat}\n` +
-            `  proxy:   ${proxy || 'NONE (direct from this server IP)'}\n` +
-            `  cookies: ${cookies ? cookies : 'none'}\n` +
-            `  error:   ${message}\n` +
-            (traceback ? `  traceback:\n${traceback}\n` : '') +
-            `[debug] ============================================\n`,
-          )
-          // Anonymous Instagram download hit a login wall — escalate once
-          // to the cookie file without spending a retry slot.
-          if (!cookies && isInstagramUrl(url) && cookieArgs().length > 0 && IG_COOKIE_RESCUE.test(message)) {
-            cookies = COOKIE_FILE
-            console.log('[ytdlp-pool] Instagram anonymous download blocked — retrying with login cookies')
-            job.speed = 'Retrying with login...'
-            notify(job, { type: 'status', message: job.speed })
-            setTimeout(() => attemptDownload(attempt, useFallbackFormat), 200)
-            return
-          }
+          console.error(`[downloads] job ${id} error (attempt ${attempt + 1}): ${message.slice(0, 300)}`)
           // Stale formatId — immediately retry with the resilient
           // H.264-preferred chain instead of using a retry slot.
           if (!useFallbackFormat && /Requested format is not available/i.test(message)) {
@@ -1503,11 +985,10 @@ export function startDownload(id: string, url: string, formatId?: string, title?
             setTimeout(() => attemptDownload(nextAttempt), RETRY_DELAY_MS * (nextAttempt))
           } else {
             job.status = 'error'
-            job.error = lastError || 'Download failed'
+            job.error = sanitizePublicError(lastError || 'Download failed')
             notify(job, { type: 'error', message: job.error })
             // Immediately reclaim any partial fragments — don't wait for the
-            // 60-min sweeper. A failed 4K download otherwise leaves ~1.5GB
-            // sitting on a tiny disk.
+            // sweeper.
             cleanupJobFiles(id)
           }
         },
@@ -1543,14 +1024,6 @@ function formatEta(seconds: number): string {
   const m = Math.floor(total / 60)
   const s = total % 60
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-}
-
-export function startDownloadWithCookies(id: string, url: string, cookiesTxt?: string): DownloadJob {
-  if (cookiesTxt) {
-    saveCookies(cookiesTxt)
-  }
-  const defaultFmt = isTwitterUrl(url) ? 'b' : 'bv*+ba/b'
-  return startDownload(id, url, defaultFmt)
 }
 
 export function cancelDownload(id: string) {

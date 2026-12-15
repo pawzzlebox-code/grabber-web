@@ -10,6 +10,7 @@ import { spawn, ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
+import { sanitizePublicError } from './security'
 
 export interface PhotoFile {
   name: string
@@ -50,7 +51,6 @@ const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv'])
 
 const photoJobs = new Map<string, PhotoJob>()
 const PHOTOS_DIR = path.join(os.tmpdir(), 'grabber-photos')
-const COOKIE_FILE = path.join(os.tmpdir(), 'grabber-downloads', 'cookies.txt')
 
 if (!fs.existsSync(PHOTOS_DIR)) fs.mkdirSync(PHOTOS_DIR, { recursive: true })
 
@@ -134,16 +134,6 @@ function isTwitterUrl(url: string): boolean {
   } catch { return false }
 }
 
-function cookieArgs(): string[] {
-  if (!fs.existsSync(COOKIE_FILE)) return []
-  try {
-    if (fs.statSync(COOKIE_FILE).size === 0) return []
-    const head = fs.readFileSync(COOKIE_FILE, { encoding: 'utf-8' }).slice(0, 60)
-    if (!/Netscape HTTP Cookie File/i.test(head)) return []
-  } catch { return [] }
-  return ['--cookies', COOKIE_FILE]
-}
-
 function proxyArgs(url?: string): string[] {
   const proxy = process.env.PROXY_URL
   if (!proxy) return []
@@ -166,6 +156,15 @@ export function getPhotoJob(id: string): PhotoJob | undefined {
 /** Photo jobs held in memory, collected or not; a restart would lose them. */
 export function photoJobCount(): number {
   return photoJobs.size
+}
+
+/** Active (in-flight) photo jobs, for internal idle health checks. */
+export function activePhotoJobCount(): number {
+  let active = 0
+  for (const j of photoJobs.values()) {
+    if (j.status === 'downloading') active++
+  }
+  return active
 }
 
 export function deletePhotoJob(id: string) {
@@ -257,7 +256,6 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
   }
 
   const args = [
-    url,
     '-d', jobDir,
     '--no-mtime',
     // Flatten so all files land directly in jobDir, no nested extractor
@@ -265,8 +263,10 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
     '-D', jobDir,
     // "<file>.json" per file: the author, site and item count for the card.
     '--write-metadata',
-    ...cookieArgs(),
     ...proxyArgs(url),
+    // End of options — prevents any URL starting with '-' from being parsed as a flag.
+    '--',
+    url,
   ]
   // gallery-dl needs PYTHONUNBUFFERED=1 to flush stdout as it works; otherwise
   // Python block-buffers when stdout is piped and nothing emerges until exit.
@@ -333,7 +333,7 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
         job.status = 'error'
         const errLine = stderr.split('\n').filter(l => l.toLowerCase().includes('error')).pop()
           || stderr.trim().split('\n').pop() || ''
-        job.error = errLine.trim() || `gallery-dl exited with code ${code}`
+        job.error = sanitizePublicError(errLine.trim() || `gallery-dl exited with code ${code}`)
       }
     }
     // Wait for the last files' probes and previews before calling it done.

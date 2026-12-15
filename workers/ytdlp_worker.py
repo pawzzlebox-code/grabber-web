@@ -190,8 +190,6 @@ def run_download(cmd):
         opts['playlist_items'] = str(cmd['playlist_items'])
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
-    if cmd.get('cookies'):
-        opts['cookiefile'] = cmd['cookies']
     # Direct media links (.m3u8/.mp4 pasted straight in) usually sit behind a
     # CDN that only answers requests carrying the referring page's headers.
     # A browser sends those automatically; a server fetch has to be told.
@@ -260,8 +258,6 @@ def run_extract_info(cmd):
         opts['impersonate'] = impersonate
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
-    if cmd.get('cookies'):
-        opts['cookiefile'] = cmd['cookies']
     hdrs = build_http_headers(cmd)
     if hdrs:
         opts['http_headers'] = hdrs

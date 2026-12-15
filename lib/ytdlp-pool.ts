@@ -17,7 +17,6 @@ export interface DownloadCommand {
   format: string
   outtmpl: string
   proxy?: string
-  cookies?: string
   playlist_items?: string | number
   no_playlist: boolean
   // Direct-link support: a raw .m3u8/.mp4 usually sits behind a CDN that
@@ -45,7 +44,6 @@ export interface ExtractInfoCommand {
   job_id: string
   url: string
   proxy?: string
-  cookies?: string
   no_playlist: boolean
   referer?: string
   user_agent?: string
