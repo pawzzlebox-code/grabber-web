@@ -16,6 +16,9 @@ services:
   bgutil-pot:
     image: brainicism/bgutil-ytdlp-pot-provider:latest
     container_name: grabber-pot
+    # Override default `--host 0.0.0.0` so Node dual-stack binds IPv6 + IPv4;
+    # required when yt-dlp workers bind an IPv6 source_address from IPV6_ROTATE_PREFIX.
+    command: ["--host", "::"]
     restart: unless-stopped
     init: true
     mem_limit: 512m
