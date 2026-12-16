@@ -165,6 +165,10 @@ export class WorkerPool {
     this.factory = opts.factory || (() => spawnPythonWorker(this.name))
   }
 
+  warm() {
+    this.ensureInitialized()
+  }
+
   private ensureInitialized() {
     if (this.initialized || this.closed) return
     this.initialized = true
@@ -346,6 +350,10 @@ export function dispatchDownload(cmd: DownloadCommand, cb: JobCallbacks): () => 
 /** Dispatch a metadata lookup to the dedicated fast info pool (never blocked by slow downloads). */
 export function dispatchExtractInfo(cmd: ExtractInfoCommand, cb: JobCallbacks): () => void {
   return infoPool.submit(cmd.job_id, JSON.stringify({ type: 'extract_info', ...cmd }) + '\n', cb)
+}
+
+export function warmInfoPool() {
+  infoPool.warm()
 }
 
 export function poolStats() {

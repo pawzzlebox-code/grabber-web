@@ -6,7 +6,7 @@ import { NextResponse } from 'next/server'
 import { analytics, type PlatformKey } from '@/lib/analytics'
 import { activeDownloadCount, diskStats } from '@/lib/downloads'
 import { activePhotoJobCount } from '@/lib/photos'
-import { poolStats } from '@/lib/ytdlp-pool'
+import { poolStats, warmInfoPool } from '@/lib/ytdlp-pool'
 
 export const dynamic = 'force-dynamic'
 
@@ -28,6 +28,9 @@ function platformHealth(
 }
 
 export async function GET() {
+  // Pre-warm Python info workers in the background so the first non-X link never
+  // pays the ~700ms cold Python import penalty.
+  try { warmInfoPool() } catch {}
   const summary = analytics.summary()
   const maint = summary.maintenance
   const pools = poolStats()

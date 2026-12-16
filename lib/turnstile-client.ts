@@ -7,6 +7,8 @@
 
 type TokenRequester = () => Promise<string | null>
 
+const SESSION_STORAGE_KEY = 'grabber-ts-until'
+
 let siteKeyProvider: TokenRequester | null = null
 let sessionValidUntil = 0
 let inFlightVerify: Promise<boolean> | null = null
@@ -14,17 +16,49 @@ let lastExchangedToken = ''
 
 export const TURNSTILE_SITE_KEY = (process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || '').trim()
 
+function readStoredValidUntil(): number {
+  if (typeof window === 'undefined') return 0
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY)
+    const n = raw ? parseInt(raw, 10) : 0
+    return Number.isFinite(n) ? n : 0
+  } catch {
+    return 0
+  }
+}
+
+function writeStoredValidUntil(ts: number) {
+  if (typeof window === 'undefined') return
+  try {
+    if (ts > 0) window.localStorage.setItem(SESSION_STORAGE_KEY, String(ts))
+    else window.localStorage.removeItem(SESSION_STORAGE_KEY)
+  } catch {}
+}
+
+function isSessionFresh(): boolean {
+  const now = Date.now()
+  if (now < sessionValidUntil) return true
+  const stored = readStoredValidUntil()
+  if (now < stored) {
+    sessionValidUntil = stored
+    return true
+  }
+  return false
+}
+
 export function registerTurnstileRequester(fn: TokenRequester | null) {
   siteKeyProvider = fn
 }
 
 export function markTurnstileVerified(ttlMs = 25 * 60 * 1000) {
   sessionValidUntil = Date.now() + ttlMs
+  writeStoredValidUntil(sessionValidUntil)
 }
 
 export function resetTurnstileSession() {
   sessionValidUntil = 0
   lastExchangedToken = ''
+  writeStoredValidUntil(0)
 }
 
 /**
@@ -72,7 +106,7 @@ export function exchangeTurnstileToken(token: string): Promise<boolean> {
  */
 export async function ensureTurnstileSession(): Promise<string | null> {
   if (!TURNSTILE_SITE_KEY) return null
-  if (Date.now() < sessionValidUntil) return null
+  if (isSessionFresh()) return null
 
   if (inFlightVerify) {
     const ok = await inFlightVerify

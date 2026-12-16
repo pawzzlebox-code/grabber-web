@@ -227,8 +227,8 @@ def run_download(cmd):
         # curl_cffi(+SOCKS5) fetches under memory pressure corrupted the heap
         # (SIGABRT). 4 is a safe middle ground; the proxy-heavy crash path is
         # also avoided now that flaky sites bypass the proxy entirely.
-        'concurrent_fragment_downloads': 4,
-        'http_chunk_size': 4 * 1024 * 1024,
+        'concurrent_fragment_downloads': 6,
+        'http_chunk_size': 10 * 1024 * 1024,
         'retries': 3,
         'fragment_retries': 5,
         'quiet': True,
