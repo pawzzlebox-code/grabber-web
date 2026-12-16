@@ -62,8 +62,8 @@ services:
       # Loopback-only host bind so /api/internal/health is reachable locally
       # by cron scripts but never directly from the public internet.
       - "127.0.0.1:3000:3000"
-    mem_limit: 3g
-    pids_limit: 256
+    mem_limit: ${WEB_MEM_LIMIT:-5g}
+    pids_limit: ${WEB_PIDS_LIMIT:-384}
     # Small bounded RAM tmpfs for OS/IPC pipes (safely below mem_limit: 3g)
     tmpfs:
       - /tmp:size=256m,mode=1777
