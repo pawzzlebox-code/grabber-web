@@ -1,12 +1,11 @@
 // Pixel-accurate X (Twitter) iOS dark-mode 9:16 (1080x1920) Tweet Card compositor
 // for in-browser WebCodecs video encoding.
 //
-// Renders the entire static card chrome ONCE onto a 1080x1920 OffscreenCanvas
-// (black top/bottom padding, avatar, display name, official scalloped verified
-// badge, @handle · relative time, official X logo, optional Grok "Translated
-// from <Language>" line, wrapped tweet text, optional quoted tweet box, and
-// official 6-icon X engagement bar) and returns the exact rounded video rect so
-// the encode loop simply clips and stamps each video frame.
+// Calibrated directly against real X iOS dark-mode screenshots normalized to
+// 1080px width: 24px outer margin, 126px avatar, 174px content column, 46px
+// header/body typography, X-blue (#1d9bf0) hashtags & mentions, 36px quoted
+// tweet padding, Grok "Translated from <Language>" line, and official 52px-box
+// (43px visual glyph) 6-icon X engagement bar with 39px counts.
 
 import type { TweetCardMeta, TweetVerifiedType } from './twitter-fast'
 
@@ -58,7 +57,7 @@ const COLOR_BG = '#000000'
 const COLOR_TEXT = '#e7e9ea'
 const COLOR_MUTED = '#71767b'
 const COLOR_BORDER = '#2f3336'
-const COLOR_LIKE = '#f91880'
+const COLOR_LINK = '#1d9bf0'
 
 // Official X 24x24 / 22x22 SVG icon paths for 1:1 iOS dark-mode fidelity.
 const SVG_X_LOGO =
@@ -69,14 +68,17 @@ const SVG_REPLY_24 =
   'M1.751 10c0-4.42 3.584-8 8.005-8h4.366c4.49 0 8.129 3.64 8.129 8.13 0 2.96-1.607 5.68-4.196 7.11l-8.054 4.46v-3.69h-.067c-4.49.1-8.183-3.51-8.183-8.01zm8.005-6c-3.317 0-6.005 2.69-6.005 6 0 3.37 2.77 6.08 6.138 6.01l.351-.01h1.761v2.3l5.087-2.81c1.951-1.08 3.163-3.13 3.163-5.36 0-3.39-2.744-6.13-6.129-6.13H9.756z'
 const SVG_REPOST_24 =
   'M4.5 3.88l4.432 4.14-1.364 1.46L5.5 7.55V16c0 1.1.896 2 2 2H13v2H7.5c-2.209 0-4-1.79-4-4V7.55L1.432 9.48.068 8.02 4.5 3.88zM16.5 6H11V4h5.5c2.209 0 4 1.79 4 4v8.45l2.068-1.93 1.364 1.46-4.432 4.14-4.432-4.14 1.364-1.46 2.068 1.93V8c0-1.1-.896-2-2-2z'
-const SVG_HEART_FILLED_24 =
-  'M20.884 13.19c-1.351 2.48-4.001 5.12-8.379 7.67l-.503.3-.504-.3c-4.379-2.55-7.029-5.19-8.382-7.67-1.36-2.5-1.41-4.86-.514-6.67.887-1.79 2.647-2.91 4.601-3.01 1.651-.09 3.368.56 4.798 2.01 1.429-1.45 3.146-2.1 4.796-2.01 1.954.1 3.714 1.22 4.601 3.01.896 1.81.846 4.17-.514 6.67z'
+const SVG_HEART_OUTLINE_24 =
+  'M16.697 5.5c-1.222-.06-2.679.51-3.89 2.16l-.805 1.09-.806-1.09C9.984 6.01 8.526 5.44 7.304 5.5c-1.243.07-2.349.78-2.91 1.91-.552 1.12-.633 2.78.479 4.82 1.074 1.97 3.257 4.27 7.129 6.61 3.87-2.34 6.052-4.64 7.126-6.61 1.111-2.04 1.03-3.7.477-4.82-.561-1.13-1.666-1.84-2.908-1.91zm4.187 7.69c-1.351 2.48-4.001 5.12-8.379 7.67l-.503.3-.504-.3c-4.379-2.55-7.029-5.19-8.382-7.67-1.36-2.5-1.41-4.86-.514-6.67.887-1.79 2.647-2.91 4.601-3.01 1.651-.09 3.368.56 4.798 2.01 1.429-1.45 3.146-2.1 4.796-2.01 1.954.1 3.714 1.22 4.601 3.01.896 1.81.846 4.17-.514 6.67z'
 const SVG_BOOKMARK_24 =
   'M4 4.5C4 3.12 5.119 2 6.5 2h11C18.881 2 20 3.12 20 4.5v18.44l-8-5.71-8 5.71V4.5zM6.5 4c-.276 0-.5.22-.5.5v14.56l6-4.29 6 4.29V4.5c0-.28-.224-.5-.5-.5h-11z'
 const SVG_SHARE_24 =
   'M12 2.59l5.7 5.7-1.41 1.42L13 6.41V16h-2V6.41l-3.3 3.3-1.41-1.42L12 2.59zM21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z'
 
-/** Format engagement counts like X: 39, 259, 2.5K, 14K, 1.2M. */
+// Matches #hashtags (including CJK/Unicode tags like #恋とき) and @mentions.
+const HIGHLIGHT_TOKEN_RE = /(#[\p{L}\p{N}_]+|@[A-Za-z0-9_]{1,15})/gu
+
+/** Format engagement counts like X: 39, 114, 1K, 2.5K, 34K, 1.2M. */
 export function formatCompactCount(n?: number): string {
   if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return ''
   if (n >= 1_000_000) {
@@ -182,6 +184,42 @@ function truncateText(text: string, maxWidth: number, measure: (s: string) => nu
     s = s.slice(0, -1)
   }
   return `${s.trimEnd()}…`
+}
+
+/** Paint a single line of tweet text, coloring #hashtags and @mentions in X blue (#1d9bf0). */
+function drawTweetTextLine(
+  ctx: OffscreenCanvasRenderingContext2D,
+  line: string,
+  x: number,
+  y: number,
+) {
+  if (!line) return
+  HIGHLIGHT_TOKEN_RE.lastIndex = 0
+  let cursor = x
+  let lastIdx = 0
+  let match: RegExpExecArray | null
+  while ((match = HIGHLIGHT_TOKEN_RE.exec(line)) !== null) {
+    // Only highlight @mentions when preceded by start-of-line or whitespace (not emails)
+    const token = match[0]
+    const prevChar = match.index > 0 ? line[match.index - 1] : ' '
+    if (token.startsWith('@') && !/[\s(\["'“‘]/.test(prevChar)) {
+      continue
+    }
+    if (match.index > lastIdx) {
+      const plain = line.slice(lastIdx, match.index)
+      ctx.fillStyle = COLOR_TEXT
+      ctx.fillText(plain, cursor, y)
+      cursor += ctx.measureText(plain).width
+    }
+    ctx.fillStyle = COLOR_LINK
+    ctx.fillText(token, cursor, y)
+    cursor += ctx.measureText(token).width
+    lastIdx = match.index + token.length
+  }
+  if (lastIdx < line.length) {
+    ctx.fillStyle = COLOR_TEXT
+    ctx.fillText(line.slice(lastIdx), cursor, y)
+  }
 }
 
 /** Trace a rounded rectangle path on a 2D canvas context. */
@@ -316,19 +354,19 @@ function drawGrokIcon(
   const s = size / 24
   ctx.scale(s, s)
   ctx.strokeStyle = color
-  ctx.lineWidth = 2.15
+  ctx.lineWidth = 2.05
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
 
-  // Open ring with subtle upper-right gap where the diagonal slash cuts through
+  // Open ring with subtle upper-right gap where the diagonal slash exits
   ctx.beginPath()
   ctx.arc(12, 12, 7.6, -0.32 * Math.PI, 1.52 * Math.PI)
   ctx.stroke()
 
   // Diagonal slash cutting cleanly from bottom-left to top-right
   ctx.beginPath()
-  ctx.moveTo(4.2, 19.8)
-  ctx.lineTo(19.8, 4.2)
+  ctx.moveTo(4.0, 20.0)
+  ctx.lineTo(20.0, 4.0)
   ctx.stroke()
 
   ctx.restore()
@@ -350,7 +388,7 @@ function drawEngagementIcon(
       drawSvgPath(ctx, SVG_REPOST_24, 24, x, y, size, color)
       return
     case 'like':
-      drawSvgPath(ctx, SVG_HEART_FILLED_24, 24, x, y, size, color)
+      drawSvgPath(ctx, SVG_HEART_OUTLINE_24, 24, x, y, size, color)
       return
     case 'grok':
       drawGrokIcon(ctx, x, y, size, color)
@@ -387,20 +425,21 @@ export async function renderTweetCardBackdrop(
   const ctx = canvas.getContext('2d', { alpha: false })
   if (!ctx) throw new Error('Failed to create 2D context for Tweet Card')
 
-  // 1:1 X iOS dark-mode proportions at 1080px canvas width
-  const padX = 28
-  const avatarSize = 104
-  const gutter = 22
-  const contentX = padX + avatarSize + gutter // 154
-  const contentW = outW - contentX - padX     // 898
+  // Pixel-calibrated 1:1 X iOS dark-mode geometry at 1080px canvas width
+  const padX = 24
+  const padRight = 26
+  const avatarSize = 126
+  const gutter = 24
+  const contentX = padX + avatarSize + gutter // 174
+  const contentW = outW - contentX - padRight // 880
 
-  const headerH = 50
+  const headerH = 52
   const useMainTranslation = Boolean(translate && meta.translatedText)
   const effectiveMainText = useMainTranslation ? meta.translatedText! : (meta.text || '')
-  const translationRowH = useMainTranslation ? 44 : 0
+  const translationRowH = useMainTranslation ? 48 : 0
 
-  const bodyFontSize = 41
-  const bodyLineH = 53
+  const bodyFontSize = 46
+  const bodyLineH = 58
   const bodyFont = `400 ${bodyFontSize}px ${FONT_STACK}`
 
   ctx.font = bodyFont
@@ -411,17 +450,17 @@ export async function renderTweetCardBackdrop(
     headerH + (translationRowH > 0 ? translationRowH + 8 : 0) + mainTextH,
   )
 
-  // Quoted tweet text metrics (if present)
-  const quotePad = 26
-  const quoteHeaderH = 48
-  const quoteFontSize = 37
-  const quoteLineH = 48
+  // Quoted tweet text metrics (calibrated 1:1 to real X quote box)
+  const quotePad = 36
+  const quoteHeaderH = 54
+  const quoteFontSize = 44
+  const quoteLineH = 56
   const quoteTextFont = `400 ${quoteFontSize}px ${FONT_STACK}`
   const useQuoteTranslation = Boolean(translate && meta.quote?.translatedText)
   const effectiveQuoteText = meta.quote
     ? (useQuoteTranslation ? meta.quote.translatedText! : (meta.quote.text || ''))
     : ''
-  const quoteTransRowH = useQuoteTranslation ? 40 : 0
+  const quoteTransRowH = useQuoteTranslation ? 46 : 0
 
   let quoteLines: string[] = []
   let quoteNonVideoH = 0
@@ -436,21 +475,21 @@ export async function renderTweetCardBackdrop(
     quoteNonVideoH =
       quotePad * 2 +
       quoteHeaderH +
-      (quoteTransRowH > 0 ? quoteTransRowH + 6 : 0) +
-      (quoteLines.length > 0 ? 12 + quoteLines.length * quoteLineH : 0)
+      (quoteTransRowH > 0 ? quoteTransRowH + 18 : 0) +
+      (quoteLines.length > 0 ? 18 + quoteLines.length * quoteLineH : 0)
   }
 
   const hasAnyStat = showStats && (
     (meta.replies ?? 0) > 0 || (meta.retweets ?? 0) > 0 || (meta.likes ?? 0) > 0
   )
-  const statsBarH = hasAnyStat ? 74 : 0
+  const statsBarH = hasAnyStat ? 78 : 0
 
   // Reserve generous pure-black top & bottom margins (>= 96px each)
   const minVerticalPad = 96
   const videoSlotW = meta.videoInQuote && meta.quote ? contentW - quotePad * 2 : contentW
   const videoTopGap = 24
   const quoteGap = !meta.videoInQuote && meta.quote ? 24 : 0
-  const quoteVideoGap = meta.videoInQuote && meta.quote ? 20 : 0
+  const quoteVideoGap = meta.videoInQuote && meta.quote ? 24 : 0
 
   const chromeH =
     headerAndTextH +
@@ -460,7 +499,7 @@ export async function renderTweetCardBackdrop(
     quoteNonVideoH +
     statsBarH
 
-  const maxVideoH = Math.max(360, Math.min(1120, outH - minVerticalPad * 2 - chromeH))
+  const maxVideoH = Math.max(360, Math.min(1100, outH - minVerticalPad * 2 - chromeH))
   const safeSrcW = Math.max(2, srcW || 1280)
   const safeSrcH = Math.max(2, srcH || 720)
   const aspect = safeSrcW / safeSrcH
@@ -483,7 +522,7 @@ export async function renderTweetCardBackdrop(
   ctx.fillStyle = COLOR_BG
   ctx.fillRect(0, 0, outW, outH)
 
-  // 2. Main author avatar
+  // 2. Main author avatar (126x126 at x=24)
   drawAvatar(
     ctx,
     mainAvatar,
@@ -494,29 +533,29 @@ export async function renderTweetCardBackdrop(
     meta.verifiedType === 'gold',
   )
 
-  // 3. Top-right official X logo
-  const xLogoSize = 46
-  const xLogoX = outW - padX - xLogoSize
-  drawSvgPath(ctx, SVG_X_LOGO, 24, xLogoX, startY + 2, xLogoSize, COLOR_TEXT)
+  // 3. Top-right official X logo (50px SVG box -> ~44px visual glyph)
+  const xLogoSize = 50
+  const xLogoX = outW - padRight - xLogoSize + 3
+  drawSvgPath(ctx, SVG_X_LOGO, 24, xLogoX, startY - 2, xLogoSize, COLOR_TEXT)
 
-  // 4. Author header line: Display Name [verified] @handle · 22h
-  const headerBaselineY = startY + 40
+  // 4. Author header line: Display Name [verified] @handle · 10h
+  const headerBaselineY = startY + 42
   const maxHeaderRight = xLogoX - 20
   let cursorX = contentX
 
   ctx.textAlign = 'left'
   ctx.textBaseline = 'alphabetic'
-  ctx.font = `700 42px ${FONT_STACK}`
+  ctx.font = `700 46px ${FONT_STACK}`
   ctx.fillStyle = COLOR_TEXT
-  const badgeSize = 40
+  const badgeSize = 44
   const badgeRoom = meta.verifiedType ? badgeSize + 10 : 0
-  const maxNameW = Math.max(150, maxHeaderRight - cursorX - badgeRoom - 160)
+  const maxNameW = Math.max(160, maxHeaderRight - cursorX - badgeRoom - 170)
   const drawnName = truncateText(meta.authorName || 'X', maxNameW, (s) => ctx.measureText(s).width)
   ctx.fillText(drawnName, cursorX, headerBaselineY)
   cursorX += ctx.measureText(drawnName).width
 
   if (meta.verifiedType) {
-    drawVerifiedBadge(ctx, meta.verifiedType, cursorX + 8, headerBaselineY - 33, badgeSize)
+    drawVerifiedBadge(ctx, meta.verifiedType, cursorX + 8, headerBaselineY - 36, badgeSize)
     cursorX += badgeSize + 16
   } else {
     cursorX += 12
@@ -525,7 +564,7 @@ export async function renderTweetCardBackdrop(
   const age = formatRelativeTweetAge(meta.createdAt)
   const metaTail = [meta.authorHandle, age].filter(Boolean).join(' · ')
   if (metaTail && cursorX < maxHeaderRight - 40) {
-    ctx.font = `400 39px ${FONT_STACK}`
+    ctx.font = `400 44px ${FONT_STACK}`
     ctx.fillStyle = COLOR_MUTED
     const drawnMeta = truncateText(metaTail, maxHeaderRight - cursorX, (s) => ctx.measureText(s).width)
     ctx.fillText(drawnMeta, cursorX, headerBaselineY)
@@ -534,10 +573,10 @@ export async function renderTweetCardBackdrop(
   // 5. Optional Grok "Translated from <Language>" line (1:1 X iOS)
   let flowY = startY + headerH
   if (useMainTranslation) {
-    flowY += 6
-    const grokSize = 30
-    drawGrokIcon(ctx, contentX, flowY + 4, grokSize, COLOR_MUTED)
-    ctx.font = `400 34px ${FONT_STACK}`
+    flowY += 8
+    const grokSize = 36
+    drawGrokIcon(ctx, contentX, flowY + 3, grokSize, COLOR_MUTED)
+    ctx.font = `400 38px ${FONT_STACK}`
     ctx.fillStyle = COLOR_MUTED
     ctx.textAlign = 'left'
     ctx.textBaseline = 'top'
@@ -548,15 +587,14 @@ export async function renderTweetCardBackdrop(
     flowY += translationRowH
   }
 
-  // 6. Main tweet caption text
+  // 6. Main tweet caption text (with X-blue #hashtags & @mentions)
   if (mainTextLines.length > 0) {
     flowY += 10
     ctx.font = bodyFont
-    ctx.fillStyle = COLOR_TEXT
     ctx.textAlign = 'left'
     ctx.textBaseline = 'top'
     for (const line of mainTextLines) {
-      if (line) ctx.fillText(line, contentX, flowY)
+      drawTweetTextLine(ctx, line, contentX, flowY)
       flowY += bodyLineH
     }
   }
@@ -570,7 +608,7 @@ export async function renderTweetCardBackdrop(
     traceRoundedRect(ctx, contentX, boxY, contentW, qBoxH, 32)
     ctx.fillStyle = '#000000'
     ctx.fill()
-    ctx.lineWidth = 2
+    ctx.lineWidth = 1.5
     ctx.strokeStyle = COLOR_BORDER
     ctx.stroke()
     ctx.restore()
@@ -579,57 +617,58 @@ export async function renderTweetCardBackdrop(
     const qInnerW = contentW - quotePad * 2
     let qY = boxY + quotePad
 
-    const qAvatarSize = 48
+    const qAvatarSize = 52
     drawAvatar(ctx, quoteAvatar, q.authorName || q.authorHandle, qInnerX, qY, qAvatarSize, q.verifiedType === 'gold')
 
     let qx = qInnerX + qAvatarSize + 14
     const qRight = contentX + contentW - quotePad
-    const qBaseline = qY + 36
+    const qBaseline = qY + 41
     ctx.textAlign = 'left'
     ctx.textBaseline = 'alphabetic'
-    ctx.font = `700 36px ${FONT_STACK}`
+    ctx.font = `700 44px ${FONT_STACK}`
     ctx.fillStyle = COLOR_TEXT
-    const qBadgeSize = 34
+    const qBadgeSize = 40
     const qBadgeRoom = q.verifiedType ? qBadgeSize + 10 : 0
-    const qName = truncateText(q.authorName || 'X', Math.max(130, qRight - qx - qBadgeRoom - 120), (s) => ctx.measureText(s).width)
+    const qName = truncateText(q.authorName || 'X', Math.max(140, qRight - qx - qBadgeRoom - 140), (s) => ctx.measureText(s).width)
     ctx.fillText(qName, qx, qBaseline)
     qx += ctx.measureText(qName).width
 
     if (q.verifiedType) {
-      drawVerifiedBadge(ctx, q.verifiedType, qx + 7, qBaseline - 28, qBadgeSize)
+      drawVerifiedBadge(ctx, q.verifiedType, qx + 7, qBaseline - 33, qBadgeSize)
       qx += qBadgeSize + 14
     } else {
-      qx += 10
+      qx += 12
     }
 
     const qAge = formatRelativeTweetAge(q.createdAt)
     const qTail = [q.authorHandle, qAge].filter(Boolean).join(' · ')
     if (qTail && qx < qRight - 30) {
-      ctx.font = `400 34px ${FONT_STACK}`
+      ctx.font = `400 42px ${FONT_STACK}`
       ctx.fillStyle = COLOR_MUTED
       ctx.fillText(truncateText(qTail, qRight - qx, (s) => ctx.measureText(s).width), qx, qBaseline)
     }
 
     qY += quoteHeaderH
     if (useQuoteTranslation) {
-      qY += 6
-      const qGrokSize = 26
-      drawGrokIcon(ctx, qInnerX, qY + 4, qGrokSize, COLOR_MUTED)
-      ctx.font = `400 30px ${FONT_STACK}`
+      qY += 18
+      const qGrokSize = 36
+      drawGrokIcon(ctx, qInnerX, qY + 2, qGrokSize, COLOR_MUTED)
+      ctx.font = `400 37px ${FONT_STACK}`
       ctx.fillStyle = COLOR_MUTED
+      ctx.textAlign = 'left'
       ctx.textBaseline = 'top'
       const qLabel = q.translatedFrom ? `Translated from ${q.translatedFrom}` : 'Translated by Grok'
-      ctx.fillText(qLabel, qInnerX + qGrokSize + 8, qY + 2)
+      ctx.fillText(qLabel, qInnerX + qGrokSize + 10, qY + 2)
       qY += quoteTransRowH
     }
 
     if (quoteLines.length > 0) {
-      qY += 12
+      qY += 18
       ctx.font = quoteTextFont
-      ctx.fillStyle = COLOR_TEXT
+      ctx.textAlign = 'left'
       ctx.textBaseline = 'top'
       for (const line of quoteLines) {
-        if (line) ctx.fillText(line, qInnerX, qY)
+        drawTweetTextLine(ctx, line, qInnerX, qY)
         qY += quoteLineH
       }
     }
@@ -638,11 +677,11 @@ export async function renderTweetCardBackdrop(
     if (includeVideoInside) {
       qY += quoteVideoGap
       const vx = qInnerX + Math.floor((qInnerW - drawW) / 2)
-      vRect = { x: vx, y: qY, w: drawW, h: drawH, radius: 24 }
+      vRect = { x: vx, y: qY, w: drawW, h: drawH, radius: 26 }
       ctx.save()
-      traceRoundedRect(ctx, vx - 1, qY - 1, drawW + 2, drawH + 2, 25)
+      traceRoundedRect(ctx, vx - 1, qY - 1, drawW + 2, drawH + 2, 27)
       ctx.strokeStyle = COLOR_BORDER
-      ctx.lineWidth = 2
+      ctx.lineWidth = 1.5
       ctx.stroke()
       ctx.restore()
     }
@@ -664,7 +703,7 @@ export async function renderTweetCardBackdrop(
     ctx.save()
     traceRoundedRect(ctx, vx - 1, vy - 1, drawW + 2, drawH + 2, videoRadius + 1)
     ctx.strokeStyle = COLOR_BORDER
-    ctx.lineWidth = 2
+    ctx.lineWidth = 1.5
     ctx.stroke()
     ctx.restore()
     flowY = vy + drawH
@@ -675,33 +714,34 @@ export async function renderTweetCardBackdrop(
     }
   }
 
-  // 8. Official 6-icon X iOS engagement bar: Reply, Repost, Like, Grok, Bookmark, Share
+  // 8. Official 6-icon X iOS engagement bar (52px SVG box -> 43px actual glyph, 39px counts)
   if (hasAnyStat) {
-    const barY = flowY + 30
-    const iconSize = 44
+    const barY = flowY + 22
+    const iconBox = 52
+    // Exact horizontal centers measured from real X iOS at 1080w (contentX=174..1054)
     const slots: Array<{
       kind: 'reply' | 'repost' | 'like' | 'grok' | 'bookmark' | 'share'
       x: number
       label: string
-      color: string
+      gap: number
     }> = [
-      { kind: 'reply', x: contentX, label: formatCompactCount(meta.replies), color: COLOR_MUTED },
-      { kind: 'repost', x: contentX + Math.round(contentW * 0.24), label: formatCompactCount(meta.retweets), color: COLOR_MUTED },
-      { kind: 'like', x: contentX + Math.round(contentW * 0.49), label: formatCompactCount(meta.likes), color: COLOR_LIKE },
-      { kind: 'grok', x: contentX + Math.round(contentW * 0.725), label: '', color: COLOR_MUTED },
-      { kind: 'bookmark', x: contentX + Math.round(contentW * 0.845), label: '', color: COLOR_MUTED },
-      { kind: 'share', x: contentX + contentW - iconSize, label: '', color: COLOR_MUTED },
+      { kind: 'reply', x: contentX - 3, label: formatCompactCount(meta.replies), gap: 10 },
+      { kind: 'repost', x: contentX + 206, label: formatCompactCount(meta.retweets), gap: 10 },
+      { kind: 'like', x: contentX + 414, label: formatCompactCount(meta.likes), gap: 10 },
+      { kind: 'grok', x: contentX + 624, label: '', gap: 0 },
+      { kind: 'bookmark', x: contentX + 726, label: '', gap: 0 },
+      { kind: 'share', x: contentX + contentW - iconBox + 4, label: '', gap: 0 },
     ]
 
-    ctx.font = `400 34px ${FONT_STACK}`
+    ctx.font = `400 39px ${FONT_STACK}`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
 
     for (const it of slots) {
-      drawEngagementIcon(ctx, it.kind, it.x, barY, iconSize, it.color)
+      drawEngagementIcon(ctx, it.kind, it.x, barY, iconBox, COLOR_MUTED)
       if (it.label) {
-        ctx.fillStyle = it.color
-        ctx.fillText(it.label, it.x + iconSize + 12, barY + iconSize / 2 + 1)
+        ctx.fillStyle = COLOR_MUTED
+        ctx.fillText(it.label, it.x + iconBox + it.gap, barY + iconBox / 2 + 2)
       }
     }
   }
