@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { RefreshCw, LogOut, Trash2, Check, RotateCcw, AlertCircle, Shield, Bug } from 'lucide-react'
+import { RefreshCw, LogOut, Trash2, Check, RotateCcw, AlertCircle, Shield, Bug, Activity } from 'lucide-react'
 
 type PlatformKey = 'youtube' | 'x' | 'instagram' | 'tiktok' | 'other'
 type WindowKey = 'today' | 'last7d' | 'last30d' | 'allTime'
@@ -30,6 +30,19 @@ interface BugReport {
   userAgent?: string
 }
 
+interface ActivityEntry {
+  id: string
+  at: number
+  kind: 'info' | 'download' | 'direct' | 'photo' | 'error'
+  stage: 'info' | 'download' | 'photo' | 'direct' | 'webcodecs' | 'share'
+  platform: PlatformKey
+  ok: boolean
+  url?: string
+  detail?: string
+  ms?: number
+  device?: string
+}
+
 interface AdminStatsPayload {
   analytics: {
     today: Bucket
@@ -43,6 +56,7 @@ interface AdminStatsPayload {
     maintenance: { enabled: boolean; message: string }
   }
   reports: BugReport[]
+  activity?: ActivityEntry[]
   system: {
     activeVideoJobs: number
     activePhotoJobs: number
@@ -104,6 +118,7 @@ export default function AdminDashboard() {
   const [data, setData] = useState<AdminStatsPayload | null>(null)
   const [windowKey, setWindowKey] = useState<WindowKey>('today')
   const [reportFilter, setReportFilter] = useState<'open' | 'all'>('open')
+  const [activityFilter, setActivityFilter] = useState<'all' | 'errors' | 'downloads'>('all')
   const [maintMsg, setMaintMsg] = useState('')
   const [maintDirty, setMaintDirty] = useState(false)
   const [actionNote, setActionNote] = useState('')
@@ -265,6 +280,13 @@ export default function AdminDashboard() {
 
   const bucket = data?.analytics[windowKey]
   const reports = (data?.reports || []).filter(r => reportFilter === 'all' || r.status === 'open')
+  const allActivity = data?.activity || []
+  const activity = allActivity.filter(a => {
+    if (activityFilter === 'errors') return !a.ok
+    if (activityFilter === 'downloads') return a.stage === 'download' || a.stage === 'direct' || a.stage === 'photo' || a.stage === 'webcodecs'
+    return true
+  })
+  const errorActivityCount = allActivity.filter(a => !a.ok).length
   const sys = data?.system
   const maint = data?.analytics.maintenance
 
@@ -419,6 +441,81 @@ export default function AdminDashboard() {
               )}
             </section>
           </div>
+
+          {/* Live Activity Log (every lookup, download, and silent failure — last 150) */}
+          <section className="panel p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-text-primary flex items-center gap-1.5">
+                <Activity size={14} /> Live Activity Log ({allActivity.length} recent · {errorActivityCount} failed)
+              </h2>
+              <div className="flex flex-wrap items-center gap-1">
+                {([
+                  ['all', 'All'],
+                  ['errors', `Errors (${errorActivityCount})`],
+                  ['downloads', 'Downloads'],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    onClick={() => setActivityFilter(key)}
+                    className={`px-2 py-0.5 text-[10px] font-bold ${activityFilter === key ? 'raised-sel' : 'raised'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {allActivity.length > 0 && (
+                  <button
+                    onClick={() => runAction({ action: 'clear-activity' }, 'Activity log cleared.')}
+                    className="raised px-2 py-0.5 text-[10px] font-bold text-danger ml-1"
+                    title="Clear activity log"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activity.length === 0 ? (
+              <p className="text-xs text-text-muted">
+                {activityFilter === 'errors' ? 'No failures logged yet.' : 'No activity logged yet.'}
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
+                {activity.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-2 border border-subtle bg-surface-2/60 space-y-1 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono text-text-muted">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`px-1.5 py-0.5 font-bold uppercase ${item.ok ? 'bg-success/20 text-success' : 'bg-danger/20 text-danger'}`}>
+                          {item.ok ? 'OK' : 'FAIL'}
+                        </span>
+                        <span className="px-1.5 py-0.5 bg-surface border border-subtle text-text-primary font-bold uppercase">
+                          {item.stage}
+                        </span>
+                        <span className="font-semibold text-text-secondary uppercase">
+                          {SITE_LABELS[item.platform] || item.platform}
+                        </span>
+                        {typeof item.ms === 'number' && <span>· {item.ms >= 1000 ? `${(item.ms / 1000).toFixed(2)}s` : `${item.ms}ms`}</span>}
+                        {item.device && <span>· {item.device}</span>}
+                      </div>
+                      <span>{fmtAge(item.at)}</span>
+                    </div>
+                    {item.url && (
+                      <p className="text-[11px] font-mono text-accent truncate">
+                        <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline">{item.url}</a>
+                      </p>
+                    )}
+                    {item.detail && (
+                      <p className={`text-[11px] font-mono break-words ${item.ok ? 'text-text-secondary' : 'text-danger font-semibold'}`}>
+                        {item.detail}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
 
           {/* Feedback & Bug Reports Inbox */}
           <section className="panel p-3.5 space-y-3">

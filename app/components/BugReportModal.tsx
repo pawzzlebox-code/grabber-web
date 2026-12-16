@@ -224,7 +224,6 @@ export default function BugReportModal({
                     : "e.g. Stuck at 50% on iPhone Safari, or wouldn't save to Photos..."
                 }
                 maxLength={600}
-                autoFocus
                 className="w-full p-2.5 text-xs inset-field focus:outline-none resize-none"
               />
             </label>

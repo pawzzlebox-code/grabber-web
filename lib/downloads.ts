@@ -1315,7 +1315,12 @@ export function startDownload(id: string, url: string, formatId?: string, title?
               job.status = 'done'
               job.percent = 100
               job.finishedAt = Date.now()
-              analytics.recordEvent('download', { url })
+              analytics.recordEvent('download', {
+                url,
+                stage: 'download',
+                detail: `${formatId || 'best'}${job.totalSize ? ` · ${job.totalSize}` : ''}${job.sourceCodec ? ` · ${job.sourceCodec}` : ''}`,
+                ms: job.finishedAt - job.createdAt,
+              })
               notify(job, { type: 'done', fileName: job.fileName! })
             }
 
@@ -1384,7 +1389,12 @@ export function startDownload(id: string, url: string, formatId?: string, title?
               job.finishedAt = Date.now()
               job.error = sanitizePublicError(lastError || 'Download failed')
               ipConcurrency.release(id)
-              analytics.recordEvent('error', { url, errorReason: job.error })
+              analytics.recordEvent('error', {
+                url,
+                stage: 'download',
+                errorReason: job.error,
+                ms: job.finishedAt - job.createdAt,
+              })
               notify(job, { type: 'error', message: job.error })
               cleanupJobFiles(id)
             }

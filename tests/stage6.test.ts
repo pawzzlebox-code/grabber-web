@@ -112,6 +112,35 @@ test('UX & Growth: GrabberApp supports ?url= auto-fetch, live status check, iOS 
 
   const adminPageSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/page.tsx'), 'utf-8')
   assert.match(adminPageSrc, /index:\s*false/)
+
+  // Feedback modal must not autoFocus on mobile (avoids unwanted keyboard popup)
+  const modalSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/BugReportModal.tsx'), 'utf-8')
+  assert.doesNotMatch(modalSrc, /\bautoFocus\b/)
+})
+
+test('Activity Log: AnalyticsStore records recent lookups, downloads, and silent client errors', () => {
+  const store = new AnalyticsStore(null)
+  store.recordEvent('info', { url: 'https://x.com/i/status/1', stage: 'info', detail: 'MISS · 1080p', ms: 240 })
+  store.recordActivity({
+    kind: 'error',
+    stage: 'webcodecs',
+    ok: false,
+    url: 'https://x.com/i/status/1',
+    detail: 'WebCodecs encode failed',
+    ms: 1200,
+    device: 'iOS Safari',
+  })
+
+  const log = store.listActivity()
+  assert.equal(log.length, 2)
+  assert.equal(log[0].stage, 'webcodecs')
+  assert.equal(log[0].ok, false)
+  assert.equal(log[0].device, 'iOS Safari')
+  assert.equal(log[1].stage, 'info')
+  assert.equal(log[1].ms, 240)
+
+  store.clearActivity()
+  assert.equal(store.listActivity().length, 0)
 })
 
 test('Moderation: checkFeedbackRespectful blocks profanity, obfuscation, hostility, and allows normal bug/feature notes', () => {

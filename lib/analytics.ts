@@ -12,6 +12,7 @@ import crypto from 'crypto'
 
 export type PlatformKey = 'youtube' | 'x' | 'instagram' | 'tiktok' | 'other'
 export type EventKind = 'info' | 'download' | 'direct' | 'photo' | 'error'
+export type ActivityStage = 'info' | 'download' | 'photo' | 'direct' | 'webcodecs' | 'share'
 export type PlatformServiceHealth = 'operational' | 'busy' | 'degraded' | 'maintenance'
 
 export function evaluatePlatformHealth(
@@ -70,6 +71,19 @@ export interface BugReport {
   userAgent?: string
 }
 
+export interface ActivityEntry {
+  id: string
+  at: number
+  kind: EventKind
+  stage: ActivityStage
+  platform: PlatformKey
+  ok: boolean
+  url?: string
+  detail?: string
+  ms?: number
+  device?: string
+}
+
 export interface MaintenanceState {
   enabled: boolean
   message: string
@@ -80,11 +94,13 @@ interface PersistedState {
   errorReasons: Record<string, number>
   recentOutcomes: Record<PlatformKey, boolean[]>
   reports: BugReport[]
+  activity: ActivityEntry[]
   maintenance: MaintenanceState
 }
 
 const MAX_DAYS_RETAINED = 60
 const MAX_BUG_REPORTS = 200
+const MAX_ACTIVITY_LOG = 150
 const MAX_ERROR_BUCKETS = 30
 const MAX_RECENT_OUTCOMES = 8
 
@@ -122,6 +138,7 @@ function emptyState(): PersistedState {
     errorReasons: {},
     recentOutcomes: emptyRecentOutcomes(),
     reports: [],
+    activity: [],
     maintenance: { enabled: false, message: 'Grabber is briefly down for maintenance. Back in a few minutes.' },
   }
 }
@@ -187,6 +204,7 @@ export class AnalyticsStore {
         errorReasons: parsed?.errorReasons && typeof parsed.errorReasons === 'object' ? parsed.errorReasons : {},
         recentOutcomes,
         reports: Array.isArray(parsed?.reports) ? parsed.reports.slice(0, MAX_BUG_REPORTS) : [],
+        activity: Array.isArray(parsed?.activity) ? parsed.activity.slice(0, MAX_ACTIVITY_LOG) : [],
         maintenance: parsed?.maintenance && typeof parsed.maintenance === 'object'
           ? {
               enabled: Boolean(parsed.maintenance.enabled),
@@ -240,7 +258,58 @@ export class AnalyticsStore {
     return b
   }
 
-  recordEvent(kind: EventKind, opts?: { url?: string; errorReason?: string; now?: number }) {
+  recordActivity(input: {
+    kind: EventKind
+    stage: ActivityStage
+    ok: boolean
+    url?: string
+    detail?: string
+    ms?: number
+    device?: string
+    now?: number
+  }): ActivityEntry {
+    const entry: ActivityEntry = {
+      id: crypto.randomBytes(5).toString('hex'),
+      at: input.now ?? Date.now(),
+      kind: input.kind,
+      stage: input.stage,
+      platform: classifyPlatform(input.url),
+      ok: input.ok,
+      url: input.url ? input.url.trim().slice(0, 400) : undefined,
+      detail: input.detail ? input.detail.trim().slice(0, 240) : undefined,
+      ms: typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 ? Math.round(input.ms) : undefined,
+      device: input.device ? input.device.trim().slice(0, 48) : undefined,
+    }
+    this.state.activity.unshift(entry)
+    if (this.state.activity.length > MAX_ACTIVITY_LOG) {
+      this.state.activity.length = MAX_ACTIVITY_LOG
+    }
+    this.scheduleSave(false)
+    return entry
+  }
+
+  listActivity(): ActivityEntry[] {
+    return this.state.activity
+  }
+
+  clearActivity() {
+    this.state.activity = []
+    this.scheduleSave(true)
+  }
+
+  recordEvent(
+    kind: EventKind,
+    opts?: {
+      url?: string
+      errorReason?: string
+      now?: number
+      stage?: ActivityStage
+      detail?: string
+      ms?: number
+      device?: string
+      skipActivity?: boolean
+    },
+  ) {
     const b = this.bucketFor(todayKey(opts?.now))
     const site = classifyPlatform(opts?.url)
     b[kind]++
@@ -263,7 +332,22 @@ export class AnalyticsStore {
     if (this.state.recentOutcomes[site].length > MAX_RECENT_OUTCOMES) {
       this.state.recentOutcomes[site] = this.state.recentOutcomes[site].slice(-MAX_RECENT_OUTCOMES)
     }
-    this.scheduleSave(false)
+    if (!opts?.skipActivity) {
+      const stage: ActivityStage = opts?.stage || (kind === 'error' ? 'download' : kind)
+      const detail = opts?.detail || (kind === 'error' ? opts?.errorReason : undefined)
+      this.recordActivity({
+        kind,
+        stage,
+        ok: kind !== 'error',
+        url: opts?.url,
+        detail,
+        ms: opts?.ms,
+        device: opts?.device,
+        now: opts?.now,
+      })
+    } else {
+      this.scheduleSave(false)
+    }
   }
 
   addBugReport(input: {

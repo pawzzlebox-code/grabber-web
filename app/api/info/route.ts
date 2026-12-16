@@ -79,11 +79,18 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: syntaxRef.error }, { status: 400, headers })
   }
 
+  const startedAt = Date.now()
   const cached = getCachedVideoInfo(syntaxUrl.url)
   if (cached) {
-    analytics.recordEvent('info', { url: syntaxUrl.url })
+    const topLabel = cached[0]?.formats[0]?.label || 'video'
+    analytics.recordEvent('info', {
+      url: syntaxUrl.url,
+      stage: 'info',
+      detail: `HIT · ${topLabel}${cached.length > 1 ? ` (${cached.length} vids)` : ''}`,
+      ms: Date.now() - startedAt,
+    })
     if (cached.some((v) => v.formats.some((f) => !!f.directUrl))) {
-      analytics.recordEvent('direct', { url: syntaxUrl.url })
+      analytics.recordEvent('direct', { url: syntaxUrl.url, skipActivity: true })
     }
     return NextResponse.json({ videos: cached }, { headers: { ...headers, 'x-cache': 'HIT' } })
   }
@@ -100,21 +107,37 @@ export async function GET(req: NextRequest) {
 
   try {
     const videos = await fetchVideoInfo(checkedUrl.url, 0, checkedReferer.referer)
-    analytics.recordEvent('info', { url: checkedUrl.url })
+    const topLabel = videos[0]?.formats[0]?.label || 'video'
+    analytics.recordEvent('info', {
+      url: checkedUrl.url,
+      stage: 'info',
+      detail: `MISS · ${topLabel}${videos.length > 1 ? ` (${videos.length} vids)` : ''}`,
+      ms: Date.now() - startedAt,
+    })
     if (videos.some((v) => v.formats.some((f) => !!f.directUrl))) {
-      analytics.recordEvent('direct', { url: checkedUrl.url })
+      analytics.recordEvent('direct', { url: checkedUrl.url, skipActivity: true })
     }
     return NextResponse.json({ videos }, { headers: { ...headers, 'x-cache': 'MISS' } })
   } catch (err: any) {
     if (err instanceof PhotoFallbackSignal) {
-      analytics.recordEvent('info', { url: checkedUrl.url })
+      analytics.recordEvent('info', {
+        url: checkedUrl.url,
+        stage: 'info',
+        detail: 'Photo post → switched to photo engine',
+        ms: Date.now() - startedAt,
+      })
       return NextResponse.json({ videos: [], photoFallback: true }, { status: 200, headers })
     }
     if (err instanceof QueueFullError) {
       return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
     }
     const cleanErr = sanitizePublicError(err)
-    analytics.recordEvent('error', { url: checkedUrl.url, errorReason: cleanErr })
+    analytics.recordEvent('error', {
+      url: checkedUrl.url,
+      stage: 'info',
+      errorReason: cleanErr,
+      ms: Date.now() - startedAt,
+    })
     return NextResponse.json({ error: cleanErr }, { status: 500, headers })
   }
 }

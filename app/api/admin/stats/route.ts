@@ -18,6 +18,7 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     analytics: analytics.summary(),
     reports: analytics.listBugReports(),
+    activity: analytics.listActivity(),
     system: {
       activeVideoJobs: activeDownloadCount(),
       activePhotoJobs: activePhotoJobCount(),

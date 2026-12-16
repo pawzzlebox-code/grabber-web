@@ -33,6 +33,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true })
     }
 
+    if (action === 'clear-activity') {
+      analytics.clearActivity()
+      return NextResponse.json({ ok: true })
+    }
+
     return NextResponse.json({ error: 'Unknown action.' }, { status: 400 })
   } catch {
     return NextResponse.json({ error: 'Invalid request.' }, { status: 400 })

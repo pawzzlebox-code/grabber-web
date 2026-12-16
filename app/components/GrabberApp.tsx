@@ -397,6 +397,38 @@ function formatSize(bytes?: number): string {
 // Fire a short device vibration (download start / done). Works on Android +
 // desktop with a vibration motor; iOS Safari doesn't support the Vibration
 // API, so it's a harmless no-op there.
+function detectShortDevice(): string {
+  if (typeof navigator === 'undefined') return 'Unknown'
+  const ua = navigator.userAgent
+  if (/iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+    return /CriOS/.test(ua) ? 'iOS Chrome' : 'iOS Safari'
+  }
+  if (/Android/.test(ua)) return 'Android'
+  if (/Mac/.test(ua)) return 'macOS'
+  if (/Windows/.test(ua)) return 'Windows'
+  if (/Linux/.test(ua)) return 'Linux'
+  return 'Browser'
+}
+
+// Fire-and-forget zero-PII client telemetry so /admin sees direct CDN downloads
+// and silent client-side errors (WebCodecs / iOS Share) even without bug reports.
+function sendClientTelemetry(
+  stage: 'direct' | 'webcodecs' | 'share',
+  ok: boolean,
+  url?: string,
+  detail?: string,
+  ms?: number,
+) {
+  try {
+    fetch('/api/telemetry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage, ok, url, detail, ms, device: detectShortDevice() }),
+      keepalive: true,
+    }).catch(() => {})
+  } catch {}
+}
+
 function haptic(pattern: number | number[]) {
   try {
     if (typeof navigator === 'undefined') return
@@ -1416,6 +1448,7 @@ export default function GrabberApp() {
     setDownloads(prev => [job, ...prev])
 
     let blob: Blob
+    const xferStart = performance.now()
     try {
       blob = await fetchInPieces(directUrl, ac.signal, (received, total, bps) => {
         setDownloads(prev => prev.map(d => d.id !== id ? d : {
@@ -1426,13 +1459,17 @@ export default function GrabberApp() {
           totalSize: `${(total / 1048576).toFixed(2)}MiB`,
         }))
       }, streamToken)
-    } catch {
+    } catch (err: any) {
       if (ac.signal.aborted) return
+      sendClientTelemetry('direct', false, video.url, `Direct CDN failed (${err?.message || 'error'}) → server fallback`, performance.now() - xferStart)
       delete cancelHandles.current[id]
       setDownloads(prev => prev.filter(d => d.id !== id))
       handleDownload(video, formatId, formatLabel, { noDirect: true })
       return
     }
+    const xferMs = Math.round(performance.now() - xferStart)
+    const sizeMb = (blob.size / 1048576).toFixed(2)
+    const avgSpeed = formatSpeed(blob.size / Math.max(0.05, xferMs / 1000))
 
     const name = `${(video.title || 'video').slice(0, 80)}.mp4`
 
@@ -1450,18 +1487,22 @@ export default function GrabberApp() {
       setDownloads(prev => prev.map(d => d.id !== id ? d : {
         ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
       }))
+      const encStart = performance.now()
       try {
         await processOnDevice(id, blob, name, settings.verticalPad, ac.signal)
         if (ac.signal.aborted) return
+        sendClientTelemetry('webcodecs', true, video.url, `${formatLabel} · ${sizeMb}MiB (${avgSpeed}) · re-encoded`, performance.now() - encStart)
         haptic([15, 40, 15])
         maybeShowIosInstallTip()
         return
       } catch (err: any) {
         if (ac.signal.aborted || err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
+        sendClientTelemetry('webcodecs', false, video.url, `WebCodecs failed: ${err?.message || err}`, performance.now() - encStart)
         setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
       }
     }
     if (ac.signal.aborted) return
+    sendClientTelemetry('direct', true, video.url, `${formatLabel} · ${sizeMb}MiB (${avgSpeed})${isIOS() ? ' · iOS bypass' : ''}`, xferMs)
     fileCache.current[id] = new File([blob], name, { type: 'video/mp4' })
     setFileReady(prev => ({ ...prev, [id]: true }))
     setDownloads(prev => prev.map(d => d.id !== id ? d : {
@@ -1662,6 +1703,8 @@ export default function GrabberApp() {
       await navigator.share({ files: [safeFile] })
     } catch (err: any) {
       if (err?.name === 'AbortError') return
+      const dl = downloads.find(d => d.id === id)
+      sendClientTelemetry('share', false, dl?.url, `Save/Share failed: ${err?.name || ''} ${err?.message || err}`.trim())
       if (err?.name === 'InvalidStateError') {
         shareStateBroken.current = true
         handleDirectDownload(id, fileName)
