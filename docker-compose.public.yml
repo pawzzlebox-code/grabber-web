@@ -16,16 +16,17 @@ services:
   bgutil-pot:
     image: brainicism/bgutil-ytdlp-pot-provider:latest
     container_name: grabber-pot
-    # Override default `--host 0.0.0.0` so Node dual-stack binds IPv6 + IPv4;
-    # required when yt-dlp workers bind an IPv6 source_address from IPV6_ROTATE_PREFIX.
+    # Override default `--host 0.0.0.0` so Node dual-stack binds IPv6 + IPv4, and
+    # share `web`'s network namespace (`service:web`) so bgutil-pot can bind the
+    # exact per-request `/64` `source_address` forwarded by yt-dlp without EADDRNOTAVAIL.
     command: ["--host", "::"]
+    network_mode: "service:web"
+    depends_on:
+      - web
     restart: unless-stopped
     init: true
     mem_limit: 512m
     pids_limit: 128
-    networks:
-      internal:
-        ipv6_address: ${DOCKER_POT_IPV6:-2a02:c207:2384:8571:4000::20}
 
   web:
     build:
@@ -44,6 +45,9 @@ services:
       - NET_ADMIN
     sysctls:
       net.ipv6.ip_nonlocal_bind: "1"
+    extra_hosts:
+      - "bgutil-pot:${DOCKER_WEB_IPV6:-2a02:c207:2384:8571:4000::10}"
+      - "bgutil-pot:127.0.0.1"
     restart: unless-stopped
     init: true
     env_file:
@@ -58,8 +62,6 @@ services:
       # Loopback-only host bind so /api/internal/health is reachable locally
       # by cron scripts but never directly from the public internet.
       - "127.0.0.1:3000:3000"
-    depends_on:
-      - bgutil-pot
     mem_limit: 3g
     pids_limit: 256
     # Small bounded RAM tmpfs for OS/IPC pipes (safely below mem_limit: 3g)

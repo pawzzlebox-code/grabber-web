@@ -26,7 +26,7 @@
     method GET HEAD
     not header RSC *
   }
-  header @homeHtml Cache-Control "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
+  header @homeHtml >Cache-Control "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
 
   reverse_proxy web:3000 {
     flush_interval -1
