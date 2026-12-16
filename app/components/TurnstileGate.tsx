@@ -113,6 +113,7 @@ export default function TurnstileGate() {
               setTimeout(checkReady, 50)
             } else {
               mountingOnLoadRef.current = false
+              needsResetRef.current = true
               resolveAll(null)
             }
           }
@@ -122,6 +123,7 @@ export default function TurnstileGate() {
           }, { once: true })
           existing.addEventListener('error', () => {
             mountingOnLoadRef.current = false
+            needsResetRef.current = true
             resolveAll(null)
           }, { once: true })
           checkReady()
@@ -134,7 +136,10 @@ export default function TurnstileGate() {
       s.async = true
       s.defer = true
       s.onload = mountWidget
-      s.onerror = () => resolveAll(null)
+      s.onerror = () => {
+        needsResetRef.current = true
+        resolveAll(null)
+      }
       document.head.appendChild(s)
     }
 
@@ -150,6 +155,7 @@ export default function TurnstileGate() {
         const timeout = setTimeout(() => {
           const idx = pendingRef.current.indexOf(onToken)
           if (idx !== -1) pendingRef.current.splice(idx, 1)
+          needsResetRef.current = true
           resolve(null)
         }, 12_000)
 

@@ -641,3 +641,34 @@ test('P1-1, P1-2 & P2-1: bundle split, manifest icon, vibrate guard, mobile shar
   assert.match(cronSrc, /EXTRACTOR_CACHE_BUST/)
   assert.match(cronSrc, /docker image prune -f/)
 })
+
+test('Review regressions: Desktop xferShare 0-100%, direct-CDN pre-done encode guard, .dockerignore .env*, Caddy RSC no-store, POT negative TTL, and Turnstile timeout reset', () => {
+  const grabberSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf-8')
+  assert.match(grabberSrc, /const xferShare = !settings\.verticalPad && canMobileShareFiles\(\) \? 0\.85 : 0/)
+  assert.doesNotMatch(grabberSrc, /const xferShare = 0\.85\b/)
+  // Ensure isIosPhotosCompatibleMp4 runs BEFORE status: 'done' in startDirectDownload
+  const startDirectIdx = grabberSrc.indexOf('const startDirectDownload = async')
+  const prefetchFileIdx = grabberSrc.indexOf('const prefetchFile = async')
+  assert.ok(startDirectIdx > 0 && prefetchFileIdx > startDirectIdx)
+  const directBlock = grabberSrc.slice(startDirectIdx, prefetchFileIdx)
+  assert.ok(
+    directBlock.indexOf('isIosPhotosCompatibleMp4(blob)') < directBlock.indexOf("status: 'done'"),
+    'isIosPhotosCompatibleMp4 must run before marking direct download status done',
+  )
+
+  const dockerignore = fs.readFileSync(path.join(WEB_ROOT, '.dockerignore'), 'utf-8')
+  assert.match(dockerignore, /^\.env\.\*$/m)
+  assert.match(dockerignore, /^!\.env\.\*\.example$/m)
+
+  const caddySrc = fs.readFileSync(path.join(WEB_ROOT, 'Caddyfile'), 'utf-8')
+  assert.match(caddySrc, /@rscFlight/)
+  assert.match(caddySrc, /header @rscFlight >Cache-Control "private, no-store"/)
+  assert.match(caddySrc, /-X-Powered-By/)
+  assert.match(caddySrc, /not header Next-Router-Prefetch \*/)
+
+  const statusSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/api/status/route.ts'), 'utf-8')
+  assert.match(statusSrc, /POT_NEGATIVE_TTL_MS\s*=\s*3_000/)
+
+  const gateSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/TurnstileGate.tsx'), 'utf-8')
+  assert.match(gateSrc, /if \(idx !== -1\) pendingRef\.current\.splice\(idx, 1\)\s+needsResetRef\.current = true\s+resolve\(null\)/)
+})

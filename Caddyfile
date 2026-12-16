@@ -17,7 +17,16 @@
     Referrer-Policy "strict-origin-when-cross-origin"
     Permissions-Policy "camera=(), microphone=(), geolocation=()"
     -Server
+    -X-Powered-By
   }
+
+  # Never allow Next.js App Router RSC flight payloads to carry 1-year static
+  # s-maxage headers (prevents edge cache poisoning on `/` under any proxy rule).
+  @rscFlight {
+    path /
+    expression `{http.request.header.RSC} != "" || {http.request.header.Next-Router-Prefetch} != "" || {http.request.uri.query._rsc} != ""`
+  }
+  header @rscFlight >Cache-Control "private, no-store"
 
   # Cap homepage HTML Edge TTL to 5m (+1h SWR) so Cloudflare Cache Rules never
   # pin Next.js's default 1-year static HTML Cache-Control across deploys.
@@ -25,6 +34,8 @@
     path /
     method GET HEAD
     not header RSC *
+    not header Next-Router-Prefetch *
+    not expression `{http.request.uri.query._rsc} != ""`
   }
   header @homeHtml >Cache-Control "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
 

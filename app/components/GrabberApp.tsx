@@ -1247,7 +1247,10 @@ export default function GrabberApp() {
       return
     }
 
-    const xferShare = 0.85
+    // Only reserve 85% of the unified progress bar for in-memory pull when
+    // mobile Web Share will actually run `prefetchFile()`; Desktop streams
+    // `/api/file/:id` directly to disk so server progress runs 0% -> 100% + ETA.
+    const xferShare = !settings.verticalPad && canMobileShareFiles() ? 0.85 : 0
 
     try {
       const dlBody = JSON.stringify({
@@ -1354,10 +1357,12 @@ export default function GrabberApp() {
             const tooBigForMemory = fileBytes > MAX_INMEMORY_BYTES
 
             if (runOnDevice && !tooBigForMemory) {
+              setDownloads(prev => prev.map(d => d.id === data.id ? { ...d, xferShare: 0 } : d))
               prefetchAndProcess(data.id, state.fileName, settings.verticalPad)
             } else if (!tooBigForMemory && canMobileShareFiles()) {
               prefetchFile(data.id, state.fileName)
             } else {
+              setDownloads(prev => prev.map(d => d.id === data.id ? { ...d, xferShare: 0 } : d))
               triggerFileDownload(data.id, state.fileName)
             }
           }
@@ -1429,32 +1434,42 @@ export default function GrabberApp() {
       return
     }
 
-    haptic([15, 40, 15])
-    maybeShowIosInstallTip()
     const name = `${(video.title || 'video').slice(0, 80)}.mp4`
-    setDownloads(prev => prev.map(d => d.id !== id ? d : {
-      ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
-    }))
 
-    // Conservative iOS Photos bypass: skip expensive on-device WebCodecs when
-    // verticalPad is off AND the MP4 is strictly isom/mp42 + avc1 + SAR 1:1 +
-    // limited-range yuv420p (never skip on yuvj420p or iso5).
+    // Conservative iOS Photos bypass: evaluate BEFORE marking status='done' so
+    // the card never flashes premature "Ready" / "Save file" (404 window) while
+    // `isIosPhotosCompatibleMp4` or WebCodecs `processOnDevice` is still running.
     const needsProcess = canProcess && (
       settings.verticalPad ||
       (isIOS() && !(await isIosPhotosCompatibleMp4(blob)))
     )
+    if (ac.signal.aborted) return
+
     if (needsProcess) {
+      setInstantProgress(prev => ({ ...prev, [id]: { pct: 0, stage: 'Starting device encoder...' } }))
+      setDownloads(prev => prev.map(d => d.id !== id ? d : {
+        ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
+      }))
       try {
-        await processOnDevice(id, blob, name, settings.verticalPad)
+        await processOnDevice(id, blob, name, settings.verticalPad, ac.signal)
+        if (ac.signal.aborted) return
+        haptic([15, 40, 15])
+        maybeShowIosInstallTip()
         return
       } catch (err: any) {
-        if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
+        if (ac.signal.aborted || err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
         setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
       }
     }
+    if (ac.signal.aborted) return
     fileCache.current[id] = new File([blob], name, { type: 'video/mp4' })
     setFileReady(prev => ({ ...prev, [id]: true }))
+    setDownloads(prev => prev.map(d => d.id !== id ? d : {
+      ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
+    }))
     delete cancelHandles.current[id]
+    haptic([15, 40, 15])
+    maybeShowIosInstallTip()
   }
 
   // Pre-fetch file from server into cache (with progress)
@@ -1511,6 +1526,7 @@ export default function GrabberApp() {
         return
       }
 
+      if (ac.signal.aborted) return
       const ext = name.split('.').pop()?.toLowerCase()
       const mime = ext === 'webm' ? 'video/webm' : 'video/mp4'
       fileCache.current[id] = new File([blob], name, { type: mime })
@@ -1518,6 +1534,7 @@ export default function GrabberApp() {
       setSaveSpeed(prev => { const n = { ...prev }; delete n[id]; return n })
       setSaveEta(prev => { const n = { ...prev }; delete n[id]; return n })
       setFileReady(prev => ({ ...prev, [id]: true }))
+      delete cancelHandles.current[id]
     } catch {
       setSaveProgress(prev => { const n = { ...prev }; delete n[id]; return n })
       setSaveSpeed(prev => { const n = { ...prev }; delete n[id]; return n })
@@ -1526,7 +1543,7 @@ export default function GrabberApp() {
   }
 
   // Run the WebCodecs worker on a file already in memory, then cache the result.
-  const processOnDevice = async (id: string, rawBlob: Blob, name: string, padTo9x16: boolean) => {
+  const processOnDevice = async (id: string, rawBlob: Blob, name: string, padTo9x16: boolean, signal?: AbortSignal) => {
     setInstantProgress(prev => ({ ...prev, [id]: { pct: 0, stage: 'Starting device encoder...' } }))
 
     const handle = runWorker(
@@ -1539,6 +1556,7 @@ export default function GrabberApp() {
     const existingHandle = cancelHandles.current[id] || { stop: () => {} }
     cancelHandles.current[id] = { ...existingHandle, worker: handle }
     const processed = await handle.promise
+    if (signal?.aborted) return
 
     const outName = name.replace(/\.[^.]+$/, '') + '_processed.mp4'
     fileCache.current[id] = new File([processed], outName, { type: 'video/mp4' })
@@ -1597,13 +1615,15 @@ export default function GrabberApp() {
       }
 
       if (!padTo9x16 && isIOS() && await isIosPhotosCompatibleMp4(rawBlob)) {
+        if (ac.signal.aborted) return
         fileCache.current[id] = new File([rawBlob], name, { type: 'video/mp4' })
         setFileReady(prev => ({ ...prev, [id]: true }))
         delete cancelHandles.current[id]
         return
       }
+      if (ac.signal.aborted) return
 
-      await processOnDevice(id, rawBlob, name, padTo9x16)
+      await processOnDevice(id, rawBlob, name, padTo9x16, ac.signal)
     } catch (err: any) {
       if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
       setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
@@ -1714,6 +1734,21 @@ export default function GrabberApp() {
   }, [fetchInfo])
 
   const handleReload = async () => {
+    // Abort/cancel any in-flight video or photo jobs and release blobs/URLs
+    for (const id of Object.keys(cancelHandles.current)) {
+      const h = cancelHandles.current[id]
+      try { h?.stop() } catch {}
+      try { h?.abort?.abort() } catch {}
+      try { h?.worker?.cancel() } catch {}
+      if (!id.startsWith('direct-')) {
+        fetch(`/api/cancel/${id}`, { method: 'POST', cache: 'no-store' }).catch(() => {})
+      }
+    }
+    cancelHandles.current = {}
+    for (const j of photoJobs) {
+      removePhotoJob(j.id)
+    }
+
     // Clear everything first
     setUrl('')
     setVideos([])
@@ -1722,6 +1757,8 @@ export default function GrabberApp() {
     setDownloads([])
     setSaveProgress({})
     setSaveSpeed({})
+    setSaveEta({})
+    setInstantProgress({})
     setFileReady({})
     fileCache.current = {}
     autoTriggered.current = false

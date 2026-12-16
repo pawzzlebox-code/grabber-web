@@ -15,13 +15,17 @@ export type OverallHealth = 'online' | 'busy' | 'degraded' | 'maintenance'
 
 let potReachableCache: { ok: boolean; checkedAt: number } | null = null
 const POT_CHECK_TTL_MS = 30_000
+const POT_NEGATIVE_TTL_MS = 3_000
 
 async function isPotSidecarHealthy(): Promise<boolean> {
   const base = (process.env.BGUTIL_POT_BASE_URL || '').trim()
   if (!base) return true
   const now = Date.now()
-  if (potReachableCache && now - potReachableCache.checkedAt < POT_CHECK_TTL_MS) {
-    return potReachableCache.ok
+  if (potReachableCache) {
+    const ttl = potReachableCache.ok ? POT_CHECK_TTL_MS : POT_NEGATIVE_TTL_MS
+    if (now - potReachableCache.checkedAt < ttl) {
+      return potReachableCache.ok
+    }
   }
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), 1500)
