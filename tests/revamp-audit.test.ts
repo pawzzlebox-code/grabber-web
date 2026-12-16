@@ -661,10 +661,11 @@ test('Review regressions: Desktop xferShare 0-100%, direct-CDN pre-done encode g
   assert.match(dockerignore, /^!\.env\.\*\.example$/m)
 
   const caddySrc = fs.readFileSync(path.join(WEB_ROOT, 'Caddyfile'), 'utf-8')
-  assert.match(caddySrc, /@rscFlight/)
+  assert.match(caddySrc, /@rscFlight header RSC \*/)
   assert.match(caddySrc, /header @rscFlight >Cache-Control "private, no-store"/)
+  assert.match(caddySrc, /header @rscQuery >Cache-Control "private, no-store"/)
   assert.match(caddySrc, /-X-Powered-By/)
-  assert.match(caddySrc, /not header Next-Router-Prefetch \*/)
+  assert.match(caddySrc, /not query _rsc=\*/)
 
   const statusSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/api/status/route.ts'), 'utf-8')
   assert.match(statusSrc, /POT_NEGATIVE_TTL_MS\s*=\s*3_000/)
