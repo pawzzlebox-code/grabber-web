@@ -76,6 +76,15 @@ export function buildAdminClearCookie(): string {
   return `${activeAdminCookieName()}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`
 }
 
+export function buildAdminClearCookies(): string[] {
+  const isProd = process.env.NODE_ENV === 'production'
+  if (!isProd) return [buildAdminClearCookie()]
+  return [
+    `${ADMIN_HOST_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure`,
+    `${ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure`,
+  ]
+}
+
 function readCookie(cookieHeader: string | null, name: string): string | undefined {
   if (!cookieHeader) return undefined
   for (const part of cookieHeader.split(';')) {

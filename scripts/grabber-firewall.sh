@@ -38,6 +38,12 @@ CF_V6="
 "
 
 # --- IPv4 ---
+iptables -N GRABBER-L4-4 2>/dev/null || true
+iptables -F GRABBER-L4-4
+iptables -A GRABBER-L4-4 -p tcp -j RETURN
+iptables -A GRABBER-L4-4 -p udp -j RETURN
+iptables -A GRABBER-L4-4 -j DROP
+
 iptables -N GRABBER-CF4 2>/dev/null || true
 iptables -F GRABBER-CF4
 for cidr in $CF_V4; do
@@ -48,8 +54,10 @@ iptables -A GRABBER-CF4 -j DROP
 iptables -N DOCKER-USER 2>/dev/null || true
 iptables -F DOCKER-USER
 iptables -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+iptables -A DOCKER-USER -m conntrack --ctstate INVALID -j DROP
 iptables -A DOCKER-USER -p icmp -j RETURN
 iptables -A DOCKER-USER ! -i "$IFACE" -j RETURN
+iptables -A DOCKER-USER -i "$IFACE" -j GRABBER-L4-4
 iptables -A DOCKER-USER -i "$IFACE" -p tcp -m multiport ! --dports 80,443 -j DROP
 iptables -A DOCKER-USER -i "$IFACE" -p udp -m multiport ! --dports 80,443 -j DROP
 iptables -A DOCKER-USER -i "$IFACE" -p tcp -m multiport --dports 80,443 -j GRABBER-CF4
@@ -61,16 +69,26 @@ iptables -F GRABBER-INPUT4
 iptables -A GRABBER-INPUT4 -i lo -j RETURN
 iptables -A GRABBER-INPUT4 ! -i "$IFACE" -j RETURN
 iptables -A GRABBER-INPUT4 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+iptables -A GRABBER-INPUT4 -m conntrack --ctstate INVALID -j DROP
 iptables -A GRABBER-INPUT4 -p icmp -j RETURN
+iptables -A GRABBER-INPUT4 -j GRABBER-L4-4
+iptables -A GRABBER-INPUT4 -p tcp --dport 22 -m conntrack --ctstate NEW \
+  -m hashlimit --hashlimit-above 20/min --hashlimit-burst 20 \
+  --hashlimit-mode srcip --hashlimit-name grabber_ssh4 --hashlimit-htable-expire 60000 -j DROP
 iptables -A GRABBER-INPUT4 -p tcp --dport 22 -j RETURN
-iptables -A GRABBER-INPUT4 -p tcp -m multiport ! --dports 22,80,443 -m conntrack --ctstate NEW,INVALID -j DROP
-iptables -A GRABBER-INPUT4 -p udp -m multiport ! --dports 80,443 -m conntrack --ctstate NEW,INVALID -j DROP
+iptables -A GRABBER-INPUT4 -p tcp -m multiport ! --dports 22,80,443 -m conntrack --ctstate NEW -j DROP
+iptables -A GRABBER-INPUT4 -p udp -m multiport ! --dports 80,443 -m conntrack --ctstate NEW -j DROP
 iptables -A GRABBER-INPUT4 -p tcp -m multiport --dports 80,443 -j GRABBER-CF4
 iptables -A GRABBER-INPUT4 -p udp -m multiport --dports 80,443 -j GRABBER-CF4
-iptables -A GRABBER-INPUT4 -m conntrack --ctstate INVALID -j DROP
 iptables -C INPUT -j GRABBER-INPUT4 2>/dev/null || iptables -I INPUT 1 -j GRABBER-INPUT4
 
 # --- IPv6 ---
+ip6tables -N GRABBER-L4-6 2>/dev/null || true
+ip6tables -F GRABBER-L4-6
+ip6tables -A GRABBER-L4-6 -p tcp -j RETURN
+ip6tables -A GRABBER-L4-6 -p udp -j RETURN
+ip6tables -A GRABBER-L4-6 -j DROP
+
 ip6tables -N GRABBER-CF6 2>/dev/null || true
 ip6tables -F GRABBER-CF6
 for cidr6 in $CF_V6; do
@@ -81,8 +99,10 @@ ip6tables -A GRABBER-CF6 -j DROP
 ip6tables -N DOCKER-USER 2>/dev/null || true
 ip6tables -F DOCKER-USER
 ip6tables -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+ip6tables -A DOCKER-USER -m conntrack --ctstate INVALID -j DROP
 ip6tables -A DOCKER-USER -p ipv6-icmp -j RETURN
 ip6tables -A DOCKER-USER ! -i "$IFACE" -j RETURN
+ip6tables -A DOCKER-USER -i "$IFACE" -j GRABBER-L4-6
 ip6tables -A DOCKER-USER -i "$IFACE" -p tcp -m multiport ! --dports 80,443 -j DROP
 ip6tables -A DOCKER-USER -i "$IFACE" -p udp -m multiport ! --dports 80,443 -j DROP
 ip6tables -A DOCKER-USER -i "$IFACE" -p tcp -m multiport --dports 80,443 -j GRABBER-CF6
@@ -94,13 +114,17 @@ ip6tables -F GRABBER-INPUT6
 ip6tables -A GRABBER-INPUT6 -i lo -j RETURN
 ip6tables -A GRABBER-INPUT6 ! -i "$IFACE" -j RETURN
 ip6tables -A GRABBER-INPUT6 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+ip6tables -A GRABBER-INPUT6 -m conntrack --ctstate INVALID -j DROP
 ip6tables -A GRABBER-INPUT6 -p ipv6-icmp -j RETURN
+ip6tables -A GRABBER-INPUT6 -j GRABBER-L4-6
+ip6tables -A GRABBER-INPUT6 -p tcp --dport 22 -m conntrack --ctstate NEW \
+  -m hashlimit --hashlimit-above 20/min --hashlimit-burst 20 \
+  --hashlimit-mode srcip --hashlimit-srcmask 64 --hashlimit-name grabber_ssh6 --hashlimit-htable-expire 60000 -j DROP
 ip6tables -A GRABBER-INPUT6 -p tcp --dport 22 -j RETURN
-ip6tables -A GRABBER-INPUT6 -p tcp -m multiport ! --dports 22,80,443 -m conntrack --ctstate NEW,INVALID -j DROP
-ip6tables -A GRABBER-INPUT6 -p udp -m multiport ! --dports 80,443 -m conntrack --ctstate NEW,INVALID -j DROP
+ip6tables -A GRABBER-INPUT6 -p tcp -m multiport ! --dports 22,80,443 -m conntrack --ctstate NEW -j DROP
+ip6tables -A GRABBER-INPUT6 -p udp -m multiport ! --dports 80,443 -m conntrack --ctstate NEW -j DROP
 ip6tables -A GRABBER-INPUT6 -p tcp -m multiport --dports 80,443 -j GRABBER-CF6
 ip6tables -A GRABBER-INPUT6 -p udp -m multiport --dports 80,443 -j GRABBER-CF6
-ip6tables -A GRABBER-INPUT6 -m conntrack --ctstate INVALID -j DROP
 ip6tables -C INPUT -j GRABBER-INPUT6 2>/dev/null || ip6tables -I INPUT 1 -j GRABBER-INPUT6
 
 echo "Grabber Cloudflare CIDR firewall applied to DOCKER-USER + INPUT (IPv4 & IPv6)."

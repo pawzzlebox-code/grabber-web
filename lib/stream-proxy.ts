@@ -9,6 +9,7 @@ import { Readable } from 'stream'
 import { isBlockedIp, validatePublicUrl, type DnsResolver, type VerifiedAddress } from './security.ts'
 
 const MAX_REDIRECTS = 3
+const UPSTREAM_CONNECT_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_STREAM_BYTES = parseInt(
   process.env.MAX_FILESIZE_BYTES || String(500 * 1024 * 1024),
   10,
@@ -145,6 +146,7 @@ function pinnedNodeFetch(
         ...(isHttps ? { servername: parsed.hostname.replace(/^\[|\]$/g, '') } : {}),
       },
       (res) => {
+        req.setTimeout(0)
         const status = res.statusCode || 502
         const resHeaders = new Headers()
         for (const [k, v] of Object.entries(res.headers)) {
@@ -164,6 +166,10 @@ function pinnedNodeFetch(
         resolve(new Response(webBody, { status, headers: resHeaders }))
       },
     )
+
+    req.setTimeout(UPSTREAM_CONNECT_TIMEOUT_MS, () => {
+      req.destroy(new StreamProxyError(504, 'Upstream media connection timed out.'))
+    })
 
     const onAbort = () => {
       req.destroy(new DOMException('Aborted', 'AbortError'))

@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getPhotoJob, markPhotoFileServed, PHOTOS_DIR } from '@/lib/photos'
+import { ALLOWED_PHOTO_JOB_EXTS, getPhotoJob, markPhotoFileServed, PHOTOS_DIR } from '@/lib/photos'
 import {
   corsHeadersFor,
   isAllowedOrigin,
   isContainedRegularFile,
   isUuidV4,
   MEDIA_RESPONSE_SECURITY_HEADERS,
+  sanitizeMediaDownloadFilename,
 } from '@/lib/security'
 import fs from 'fs'
 import path from 'path'
@@ -17,6 +18,7 @@ function mime(filePath: string): string {
   const m: Record<string, string> = {
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
     '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif',
+    '.avif': 'image/avif', '.heic': 'image/heic', '.heif': 'image/heif', '.bmp': 'image/bmp',
     '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
     '.webm': 'video/webm', '.mkv': 'video/x-matroska',
   }
@@ -59,13 +61,22 @@ export async function GET(
     : file.fullPath
 
   const jobDir = path.join(PHOTOS_DIR, id)
-  if (!filePath || !isContainedRegularFile(filePath, jobDir)) {
+  if (
+    !filePath ||
+    !ALLOWED_PHOTO_JOB_EXTS.has(path.extname(filePath).toLowerCase()) ||
+    !isContainedRegularFile(filePath, jobDir)
+  ) {
     return new Response('File not found', { status: 404, headers: cors })
   }
 
   const stat = fs.statSync(filePath)
   const stream = fs.createReadStream(filePath)
   const isFullFile = !variant
+  const { safeName, asciiName } = sanitizeMediaDownloadFilename(
+    isFullFile ? (file.name || path.basename(filePath)) : 'preview.jpg',
+    ALLOWED_PHOTO_JOB_EXTS,
+    '.jpg',
+  )
   const webStream = new ReadableStream({
     start(controller) {
       stream.on('data', (chunk) => controller.enqueue(chunk))
@@ -81,6 +92,7 @@ export async function GET(
   return new Response(webStream, {
     headers: {
       'Content-Type': mime(filePath),
+      'Content-Disposition': `inline; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
       'Content-Length': String(stat.size),
       'Cache-Control': 'no-store',
       ...MEDIA_RESPONSE_SECURITY_HEADERS,

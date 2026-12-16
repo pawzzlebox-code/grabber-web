@@ -29,6 +29,57 @@ function stripUrls(input: string): string {
   return input.replace(/https?:\/\/\S+/gi, ' ')
 }
 
+const URL_SYMBOL_LEET_MAP: Record<string, string> = {
+  '@': 'a',
+  '$': 's',
+  '!': 'i',
+  '+': 't',
+}
+
+/**
+ * Extract alphabetic words from any embedded `http(s)://...` URLs so abusive
+ * hostnames/paths/queries (e.g. `https://evil.example/fuck-you-kys`) are caught
+ * without applying digit `LEET_MAP` (`0-9`) to random base64/numeric video IDs.
+ */
+function extractUrlModerationWords(input: string): string {
+  const urls = input.match(/https?:\/\/\S+/gi)
+  if (!urls || urls.length === 0) return ''
+
+  const chunks: string[] = []
+  for (const rawUrl of urls) {
+    let decoded = rawUrl
+    for (let pass = 0; pass < 2; pass++) {
+      try {
+        const next = decodeURIComponent(decoded)
+        if (next === decoded) break
+        decoded = next
+      } catch {
+        break
+      }
+    }
+    const withoutScheme = decoded
+      .replace(/^https?:\/\//i, '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f\u200b-\u200f\u2060\ufeff]/g, '')
+      .toLowerCase()
+
+    let mapped = ''
+    for (const ch of withoutScheme) {
+      mapped += URL_SYMBOL_LEET_MAP[ch] ?? ch
+    }
+    // Split on non-ASCII-letters (including digits) so base64/numeric IDs like
+    // `?v=5p1c_99` never turn digits into false-positive words, while actual
+    // alphabetic words separated by `/`, `-`, `_`, `.`, `?`, `=`, `&` stay intact.
+    const words = mapped
+      .replace(/([a-z])[*]+(?=[a-z])/g, '$1')
+      .replace(/[^a-z]+/g, ' ')
+      .replace(/([a-z])\1{2,}/g, '$1$1')
+      .trim()
+    if (words) chunks.push(words)
+  }
+  return chunks.join(' ')
+}
+
 function normalizeForModeration(input: string): string {
   const withoutUrls = stripUrls(input)
   const decomp = withoutUrls
@@ -149,11 +200,13 @@ export function checkFeedbackRespectful(raw: string): ModerationResult {
   }
 
   const normalized = normalizeForModeration(text)
+  const urlWords = extractUrlModerationWords(text)
   const candidates = [
     normalized,
     collapseSpacedLetters(normalized),
     collapseDoubles(normalized),
     collapseDoubles(collapseSpacedLetters(normalized)),
+    ...(urlWords ? [urlWords, collapseDoubles(urlWords)] : []),
   ]
 
   for (const candidate of candidates) {

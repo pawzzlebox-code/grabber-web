@@ -41,6 +41,16 @@ export default function AdminLoginForm() {
           <h1 className="pixel-head text-sm font-bold uppercase tracking-[0.2em]">Sign In</h1>
         </div>
         <form onSubmit={handleLogin} className="panel p-4 space-y-3">
+          <input
+            type="text"
+            name="username"
+            autoComplete="username"
+            defaultValue="admin"
+            readOnly
+            tabIndex={-1}
+            aria-hidden="true"
+            className="sr-only"
+          />
           <label className="block space-y-1.5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-text-muted">Access Key</span>
             <input

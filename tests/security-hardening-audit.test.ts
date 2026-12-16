@@ -29,12 +29,14 @@ import {
 import {
   ADMIN_COOKIE_NAME,
   ADMIN_HOST_COOKIE_NAME,
+  buildAdminClearCookies,
   buildAdminSetCookie,
   isAdminRequest,
   isValidAdminMutationRequest,
   mintAdminCookieToken,
   verifyAdminPassword,
 } from '../lib/admin-auth.ts'
+import { checkFeedbackRespectful } from '../lib/moderation.ts'
 import {
   AnalyticsStore,
   evaluatePlatformHealth,
@@ -70,8 +72,16 @@ test('CRIT-01 & CRIT-02: Caddy mTLS + trusted_proxies, Cloudflare CIDR firewall,
   assert.match(fw, /DOCKER-USER/)
   assert.match(fw, /GRABBER-CF4/)
   assert.match(fw, /GRABBER-CF6/)
+  assert.match(fw, /GRABBER-L4-4/)
+  assert.match(fw, /GRABBER-L4-6/)
+  assert.match(fw, /grabber_ssh4/)
+  assert.match(fw, /--hashlimit-srcmask 64 --hashlimit-name grabber_ssh6/)
   assert.match(fw, /--dports 80,443 -j GRABBER-CF4/)
   assert.match(fw, /--dports 80,443 -j GRABBER-CF6/)
+
+  const fwSvc = fs.readFileSync(path.join(WEB_ROOT, 'scripts/grabber-firewall.service'), 'utf-8')
+  assert.match(fwSvc, /PartOf=docker\.service/)
+  assert.match(fwSvc, /WantedBy=multi-user\.target docker\.service/)
 
   const ndp = fs.readFileSync(path.join(WEB_ROOT, 'scripts/grabber-ndp-proxy.py'), 'utf-8')
   assert.match(ndp, /"--ctstate",\s*"RELATED,ESTABLISHED"/)
@@ -215,7 +225,10 @@ test('HIGH-01 & LOW-01: next.config.js disables image optimizer, poweredByHeader
   assert.doesNotMatch(nextCfg, /NEXT_PUBLIC_BUILD/)
 
   const caddy = fs.readFileSync(path.join(WEB_ROOT, 'Caddyfile'), 'utf-8')
+  assert.match(caddy, /@internal path \/api\/internal\/\* \/api\/internal/)
+  assert.match(caddy, /rewrite @internal \/_not-found\?/)
   assert.match(caddy, /@nextImage path \/_next\/image\*/)
+  assert.match(caddy, /rewrite @nextImage \/_not-found\?/)
   assert.match(caddy, /respond @nextImage 404/)
 })
 
@@ -348,6 +361,11 @@ test('HIGH-04 & LOW-02: /admin server gating, zero bundle secret leak, SHA-256 c
     assert.match(prodCookie, /SameSite=Strict/)
     assert.match(prodCookie, /Secure/)
 
+    const clearCookies = buildAdminClearCookies()
+    assert.equal(clearCookies.length, 2)
+    assert.ok(clearCookies.some(c => c.startsWith(`${ADMIN_HOST_COOKIE_NAME}=;`) && c.includes('Max-Age=0')))
+    assert.ok(clearCookies.some(c => c.startsWith(`${ADMIN_COOKIE_NAME}=;`) && c.includes('Max-Age=0')))
+
     const tok = mintAdminCookieToken()
     assert.equal(isAdminRequest({ headers: new Headers({ cookie: `${ADMIN_HOST_COOKIE_NAME}=${tok}` }) }), true)
     assert.equal(isAdminRequest({ headers: new Headers({ cookie: `${ADMIN_COOKIE_NAME}=${tok}` }) }), true)
@@ -385,12 +403,19 @@ test('HIGH-04 & LOW-02: /admin server gating, zero bundle secret leak, SHA-256 c
     else process.env.PUBLIC_ORIGIN = prevOrigin
   }
 
-  // Client bundle files must NEVER contain literal ADMIN_SECRET or .env.public
+  // Client bundle files must NEVER contain literal ADMIN_SECRET or .env.public,
+  // and Server Component page.tsx must NOT directly import AdminDashboard (prevents
+  // Next.js App Router from shipping AdminDashboard in unauthenticated /admin HTML).
   const loginSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/AdminLoginForm.tsx'), 'utf-8')
+  const gateSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/AdminClientGate.tsx'), 'utf-8')
   const dashSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/AdminDashboard.tsx'), 'utf-8')
   const pageSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/page.tsx'), 'utf-8')
   assert.doesNotMatch(loginSrc, /ADMIN_SECRET|\.env\.public/)
+  assert.doesNotMatch(gateSrc, /ADMIN_SECRET|\.env\.public/)
   assert.doesNotMatch(dashSrc, /ADMIN_SECRET|\.env\.public/)
+  assert.doesNotMatch(pageSrc, /AdminDashboard/)
+  assert.match(gateSrc, /'use client'/)
+  assert.match(gateSrc, /lazy\(\(\)\s*=>\s*import\('\.\/AdminDashboard'\)\)/)
   assert.match(pageSrc, /export const dynamic = 'force-dynamic'/)
   assert.match(pageSrc, /isAdminRequest/)
   assert.match(dashSrc, /isSafeHttpUrl/)
@@ -461,6 +486,24 @@ test('HIGH-05: /api/status resists user-404 poisoning, errorReasons resists prot
   assert.match(repSrc, /hasTurnstileCredential/)
   assert.match(repSrc, /checkTurnstileRequest/)
   assert.match(modalSrc, /ensureTurnstileSession/)
+
+  // 6. URL moderation MUST catch profanity/slurs inside http(s):// URLs (plain, percent-encoded,
+  // and symbol-leet) without false-positiving on random base64/numeric video IDs.
+  for (const toxicUrl of [
+    'https://evil.example/fuck-you-kys',
+    'https://fuckyou.bitch.example/%6E%69%67%67%65%72',
+    'https://evil.example/f@ck-sh!t',
+    'Check this link https://stupid-idiot-trash.example/kill-yourself',
+  ]) {
+    assert.equal(checkFeedbackRespectful(toxicUrl).ok, false, `Expected toxic URL "${toxicUrl}" to be rejected`)
+  }
+  for (const cleanMediaUrl of [
+    'https://www.youtube.com/watch?v=5p1c_f4g_k1k3',
+    'https://x.com/null7XbT/status/2133147577491308668',
+    'https://www.instagram.com/p/C9ABCDEF123/',
+  ]) {
+    assert.equal(checkFeedbackRespectful(cleanMediaUrl).ok, true, `Expected valid media URL "${cleanMediaUrl}" to pass`)
+  }
 })
 
 test('HIGH-06: IPv6 /64 subnet rotation shares a single rate-limit & concurrency bucket', () => {
@@ -529,6 +572,13 @@ test('MED-02: isUuidV4 and isContainedRegularFile block traversal, symlinks, and
   const photosIdRoute = fs.readFileSync(path.join(WEB_ROOT, 'app/api/photos/[id]/route.ts'), 'utf-8')
   assert.match(photosIdRoute, /cancelLimiter\.check/)
   assert.match(photosIdRoute, /isUuidV4/)
+
+  const photosLib = fs.readFileSync(path.join(WEB_ROOT, 'lib/photos.ts'), 'utf-8')
+  const photoFileRoute = fs.readFileSync(path.join(WEB_ROOT, 'app/api/photos/[id]/file/[index]/route.ts'), 'utf-8')
+  assert.match(photosLib, /ALLOWED_PHOTO_JOB_EXTS/)
+  assert.doesNotMatch(photosLib, /'\.svg'|'\.html'|'\.exe'/)
+  assert.match(photoFileRoute, /ALLOWED_PHOTO_JOB_EXTS/)
+  assert.match(photoFileRoute, /sanitizeMediaDownloadFilename/)
 })
 
 test('MED-01, MED-03, MED-04, MED-05 & LOW-03: CSP/COOP/CORP headers, supply-chain pinning, NoNewPrivs, robots.txt, and /run stamp', () => {
@@ -536,6 +586,8 @@ test('MED-01, MED-03, MED-04, MED-05 & LOW-03: CSP/COOP/CORP headers, supply-cha
   assert.match(caddy, /Content-Security-Policy "default-src 'self'/)
   assert.match(caddy, /worker-src 'self' blob:/)
   assert.match(caddy, /https:\/\/challenges\.cloudflare\.com/)
+  assert.match(caddy, /https:\/\/static\.cloudflareinsights\.com/)
+  assert.match(caddy, /https:\/\/cloudflareinsights\.com/)
   assert.match(caddy, /https:\/\/video\.twimg\.com/)
   assert.match(caddy, /Cross-Origin-Opener-Policy "same-origin"/)
   assert.match(caddy, /Cross-Origin-Resource-Policy "same-origin"/)
@@ -558,6 +610,10 @@ test('MED-01, MED-03, MED-04, MED-05 & LOW-03: CSP/COOP/CORP headers, supply-cha
   assert.match(entrypoint, /--no-new-privs/)
   assert.match(entrypoint, /GRABBER_EGRESS4/)
   assert.match(entrypoint, /GRABBER_EGRESS6/)
+  assert.match(entrypoint, /::\/128/)
+  assert.match(entrypoint, /::ffff:0:0:0\/96/)
+  assert.match(entrypoint, /64:ff9b::\/96/)
+  assert.match(entrypoint, /2002::\/16/)
 
   const robots = fs.readFileSync(path.join(WEB_ROOT, 'public/robots.txt'), 'utf-8')
   assert.match(robots, /^Allow: \/$/m)

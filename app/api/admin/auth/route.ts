@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import {
-  buildAdminClearCookie,
+  buildAdminClearCookies,
   buildAdminSetCookie,
   isAdminConfigured,
   isAdminRequest,
@@ -61,8 +61,9 @@ export async function DELETE(req: NextRequest) {
   if (!isValidAdminMutationRequest(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }
-  return NextResponse.json(
-    { ok: true },
-    { headers: { 'Set-Cookie': buildAdminClearCookie(), ...NO_STORE } },
-  )
+  const res = NextResponse.json({ ok: true }, { headers: NO_STORE })
+  for (const cookie of buildAdminClearCookies()) {
+    res.headers.append('Set-Cookie', cookie)
+  }
+  return res
 }

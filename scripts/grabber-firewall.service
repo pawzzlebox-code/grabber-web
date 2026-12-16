@@ -1,0 +1,14 @@
+[Unit]
+Description=Grabber Cloudflare CIDR Netfilter Firewall (DOCKER-USER + INPUT)
+After=network-online.target docker.service
+Wants=network-online.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/grabber-firewall.sh
+ExecReload=/usr/local/sbin/grabber-firewall.sh
+
+[Install]
+WantedBy=multi-user.target docker.service

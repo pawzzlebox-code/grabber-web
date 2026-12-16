@@ -43,8 +43,11 @@ except Exception:
       169.254.0.0/16 \
       172.16.0.0/12 \
       192.0.0.0/24 \
+      192.0.2.0/24 \
       192.168.0.0/16 \
       198.18.0.0/15 \
+      198.51.100.0/24 \
+      203.0.113.0/24 \
       224.0.0.0/4 \
       240.0.0.0/4; do
       iptables -A GRABBER_EGRESS4 -d "$cidr" -j REJECT
@@ -66,14 +69,21 @@ except Exception:
     ip6tables -A GRABBER_EGRESS6 -d ::1/128 -p tcp --dport 4416 -j RETURN
     ip6tables -A GRABBER_EGRESS6 -d "${WEB_V6}/128" -p tcp --dport 4416 -j RETURN 2>/dev/null || true
     for cidr6 in \
+      ::/128 \
       ::1/128 \
+      ::/96 \
       ::ffff:0:0/96 \
+      ::ffff:0:0:0/96 \
+      64:ff9b::/96 \
       64:ff9b:1::/48 \
       100::/64 \
       2001::/32 \
+      2001:2::/48 \
       2001:db8::/32 \
+      2002::/16 \
       fc00::/7 \
       fe80::/10 \
+      fec0::/10 \
       ff00::/8; do
       ip6tables -A GRABBER_EGRESS6 -d "$cidr6" -j REJECT 2>/dev/null || true
     done

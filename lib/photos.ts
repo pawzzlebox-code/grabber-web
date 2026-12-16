@@ -49,6 +49,8 @@ export interface PhotoJob {
 }
 
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv'])
+const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.heic', '.heif', '.bmp'])
+export const ALLOWED_PHOTO_JOB_EXTS = new Set([...IMAGE_EXT, ...VIDEO_EXT])
 
 const PHOTO_MAX_AGE_MS = parseInt(process.env.PHOTO_MAX_AGE_MS || String(15 * 60 * 1000), 10)
 const PHOTO_POST_DELIVERY_GRACE_MS = parseInt(process.env.POST_DELIVERY_GRACE_MS || String(2 * 60 * 1000), 10)
@@ -379,6 +381,11 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
           const ext = path.extname(candidate).toLowerCase()
           if (DISALLOWED_SIDECAR_EXT.has(ext)) continue
           if (!isContainedRegularFile(candidate, jobDir)) continue
+          if (!ALLOWED_PHOTO_JOB_EXTS.has(ext)) {
+            // Never retain or serve active/executable files (.svg, .html, .exe, .xml, etc.)
+            try { fs.unlinkSync(candidate) } catch {}
+            continue
+          }
           let size = 0
           try { size = fs.statSync(candidate).size } catch {}
           const realPath = fs.realpathSync(candidate)
