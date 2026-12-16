@@ -21,3 +21,5 @@ Disallow: /
 
 User-agent: Bytespider
 Disallow: /
+
+Sitemap: https://downloadanyvideo.click/sitemap.xml
