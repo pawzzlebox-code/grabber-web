@@ -101,8 +101,9 @@ export async function verifyTurnstileToken(
     if (!res.ok) {
       return { ok: false, error: 'Verification service unavailable. Please retry.' }
     }
-    const data = (await res.json()) as { success?: boolean }
+    const data = (await res.json()) as { success?: boolean; 'error-codes'?: string[] }
     if (data.success) return { ok: true }
+    console.warn('[turnstile] siteverify rejected:', data['error-codes'] || data)
     return { ok: false, error: 'Bot verification failed. Please reload and try again.' }
   } catch {
     return { ok: false, error: 'Verification check failed. Please retry.' }
