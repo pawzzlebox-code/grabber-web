@@ -221,6 +221,56 @@ input:disabled + .cb-box { opacity: 0.6; }
   box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35);
 }
 
+/* Grouped retro container inside Settings sheet. */
+.settings-group {
+  background: rgba(51, 57, 71, 0.12);
+  border: 2px solid;
+  border-color: var(--lo) var(--hi) var(--hi) var(--lo);
+}
+
+/* Chunky retro-console ON/OFF toggle button (replaces bare checkboxes). */
+.retro-toggle {
+  min-width: 72px;
+  height: 30px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  border: 3px solid;
+  border-color: var(--hi) var(--lo) var(--lo) var(--hi);
+  text-shadow: 1px 1px 0 rgba(255, 255, 255, 0.4);
+  cursor: pointer;
+}
+.retro-toggle:hover {
+  background: #c6cad2;
+}
+.retro-toggle[aria-pressed="true"] {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: #1b3f6e #6ca0de #6ca0de #1b3f6e;
+  text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.45);
+}
+.retro-toggle[aria-pressed="true"]:hover {
+  background: #3678ca;
+}
+.retro-led {
+  width: 7px;
+  height: 7px;
+  border: 1px solid #22262e;
+  background: #6c7382;
+  flex-shrink: 0;
+}
+.retro-toggle[aria-pressed="true"] .retro-led {
+  background: #5ef08a;
+  box-shadow: 0 0 4px rgba(94, 240, 138, 0.75);
+}
+
 /* Respect the user's motion preference: collapse all animations and
    transitions to effectively instant. */
 @media (prefers-reduced-motion: reduce) {

@@ -2088,13 +2088,13 @@ export default function GrabberApp() {
       {/* Invisible Turnstile bot check (renders nothing when site key is unset) */}
       <TurnstileGate />
 
-      {/* Toolbar — live system status + settings */}
+      {/* Toolbar — live system status + compact editor toggle + settings */}
       <header className="w-full px-3 pt-3">
-        <div className="toolbar flex items-center justify-between gap-2 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-primary">
+        <div className="toolbar flex items-center justify-between gap-2 px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-primary">
           <button
             type="button"
             onClick={() => { setShowStatusModal(true); refreshSystemStatus() }}
-            className="py-1 px-1.5 -ml-1.5 inline-flex items-center gap-1.5 font-bold tracking-[0.1em] hover:text-accent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+            className="py-1 px-1.5 -ml-0.5 inline-flex items-center gap-1.5 font-bold tracking-[0.1em] hover:text-accent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
             title="View live system status"
           >
             <span
@@ -2111,17 +2111,30 @@ export default function GrabberApp() {
             />
             <span>{sysStatus ? sysStatus.label : 'Checking…'}</span>
           </button>
-          <button
-            onClick={() => setShowSettings(!showSettings)}
-            className="raised px-2.5 py-1 text-[10px] font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-            title="Settings"
-          >
-            <span className="inline-flex items-center gap-1.5"><Settings size={12} /> Settings</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab(activeTab === 'editor' ? 'download' : 'editor')}
+              className={`${activeTab === 'editor' ? 'raised-sel' : 'raised'} px-2 py-1 text-[10px] font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50`}
+              title={activeTab === 'editor' ? 'Back to Downloader' : 'Open Local Video Editor'}
+            >
+              <span className="inline-flex items-center gap-1">
+                {activeTab === 'editor' ? <><Download size={11} /> Download</> : <><Sliders size={11} /> Editor</>}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSettings(!showSettings)}
+              className="raised px-2 py-1 text-[10px] font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              title="Settings"
+            >
+              <span className="inline-flex items-center gap-1"><Settings size={11} /> Settings</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* Settings — bottom sheet */}
+      {/* Settings — clean grouped retro bottom sheet */}
       {showSettings && (
         <div className="fixed inset-0 z-50">
           <div
@@ -2129,94 +2142,108 @@ export default function GrabberApp() {
             onClick={() => setShowSettings(false)}
           />
           <div
-            className="absolute bottom-0 inset-x-0 mx-auto w-full max-w-lg sheet-panel max-h-[85vh] overflow-y-auto overscroll-contain px-4 pt-2 space-y-4 animate-sheet-up"
+            className="absolute bottom-0 inset-x-0 mx-auto w-full max-w-lg sheet-panel max-h-[85vh] overflow-y-auto overscroll-contain px-4 pt-3 space-y-3.5 animate-sheet-up"
             style={{ paddingBottom: 'calc(1.25rem + env(safe-area-inset-bottom))' }}
           >
-          <div className="mx-auto h-1.5 w-10 bg-surface-2 border border-subtle" />
-          <div className="flex items-center justify-between">
-            <p className="pixel-head text-xs font-bold uppercase tracking-[0.24em]">Settings</p>
-            <button
-              onClick={() => setSettings(defaultSettings)}
-              className="text-xs uppercase tracking-wider text-text-muted hover:text-accent transition-colors"
-            >
-              Reset
-            </button>
-          </div>
+            <div className="mx-auto h-1.5 w-10 bg-surface-2 border border-subtle" />
 
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Auto-detect clipboard</p>
-              <p className="text-xs text-text-muted">Reads copied links when returning to this tab (asks browser permission)</p>
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-subtle/35">
+              <p className="pixel-head text-xs font-bold uppercase tracking-[0.22em]">Settings</p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSettings(defaultSettings)}
+                  className="raised px-2.5 py-1 text-[10px] font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                >
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(false)}
+                  className="raised h-7 w-7 grid place-items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                  aria-label="Close settings"
+                >
+                  <X size={13} />
+                </button>
+              </div>
             </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.autoDetect} onChange={(e) => setSettings(s => ({ ...s, autoDetect: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
 
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Auto best quality</p>
-              <p className="text-xs text-text-muted">Starts the highest quality automatically when a link is fetched</p>
-            </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.autoBest} onChange={(e) => setSettings(s => ({ ...s, autoBest: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
+            {([
+              {
+                heading: 'General',
+                items: [
+                  {
+                    key: 'autoDetect' as const,
+                    title: 'Clipboard Watch',
+                    hint: 'Auto-fetch copied links',
+                  },
+                  {
+                    key: 'autoBest' as const,
+                    title: 'Auto Best Quality',
+                    hint: 'Skip format picker',
+                  },
+                  {
+                    key: 'verticalPad' as const,
+                    title: '9:16 Black Bars',
+                    hint: 'Vertical pad for Reels',
+                  },
+                ],
+              },
+              {
+                heading: 'X Tweet Card',
+                items: [
+                  {
+                    key: 'autoTweetCard' as const,
+                    title: 'Auto Tweet Card',
+                    hint: 'Wrap X videos automatically',
+                  },
+                  {
+                    key: 'tweetCardStats' as const,
+                    title: 'Show Stats Bar',
+                    hint: 'Replies, reposts & likes',
+                  },
+                  {
+                    key: 'translateTweetCard' as const,
+                    title: 'Auto-Translate',
+                    hint: 'English via X Grok',
+                  },
+                ],
+              },
+            ]).map((group) => (
+              <div key={group.heading} className="space-y-1.5">
+                <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-text-secondary px-0.5">
+                  {group.heading}
+                </p>
+                <div className="settings-group divide-y divide-[#363b46]/25">
+                  {group.items.map((item) => {
+                    const enabled = settings[item.key]
+                    return (
+                      <div key={item.key} className="flex items-center justify-between gap-4 px-3 py-2.5">
+                        <div className="min-w-0">
+                          <p className="text-[13px] font-bold text-text-primary leading-tight">{item.title}</p>
+                          <p className="text-[11px] text-text-muted leading-snug mt-0.5">{item.hint}</p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          aria-pressed={enabled}
+                          onClick={() => setSettings((s) => ({ ...s, [item.key]: !s[item.key] }))}
+                          className="retro-toggle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                        >
+                          <span className="retro-led" aria-hidden />
+                          <span>{enabled ? 'ON' : 'OFF'}</span>
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            ))}
 
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Pad to 9:16 vertical</p>
-              <p className="text-xs text-text-muted">Adds black bars for Reels/TikTok privately in your browser</p>
-            </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.verticalPad} onChange={(e) => setSettings(s => ({ ...s, verticalPad: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
-
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Auto Tweet Card (9:16)</p>
-              <p className="text-xs text-text-muted">Automatically wraps X videos inside a dark Tweet Card on a 9:16 canvas</p>
-            </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.autoTweetCard} onChange={(e) => setSettings(s => ({ ...s, autoTweetCard: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
-
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Show tweet stats on card</p>
-              <p className="text-xs text-text-muted">Shows replies, retweets &amp; likes below the video on 9:16 Tweet Cards</p>
-            </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.tweetCardStats} onChange={(e) => setSettings(s => ({ ...s, tweetCardStats: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
-
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-medium text-text-primary">Translate non-English tweets</p>
-              <p className="text-xs text-text-muted">Shows X&apos;s English translation on 9:16 Tweet Cards when available</p>
-            </div>
-            <label className="relative inline-flex cursor-pointer">
-              <input type="checkbox" checked={settings.translateTweetCard} onChange={(e) => setSettings(s => ({ ...s, translateTweetCard: e.target.checked }))} className="sr-only peer" />
-              <div className="cb-box" />
-            </label>
-          </div>
-
-          <div className="text-xs text-text-muted pt-3 border-t border-subtle space-y-1">
-            <p>
-              {webCodecsSupported
-                ? 'Video conversion & 9:16 padding run privately on your device (WebCodecs).'
-                : 'Your browser does not support WebCodecs; raw files download directly.'}
+            <p className="text-[11px] text-text-muted text-center pt-1">
+              {webCodecsSupported ? 'On-device encoder' : 'Direct mode'} · 500 MB / 45 min max · Auto-deletes
             </p>
-            <p>Limits: 500 MB / 45 min per video · up to 20 items per photo post · files auto-delete right after download.</p>
-          </div>
           </div>
         </div>
       )}
@@ -2224,32 +2251,8 @@ export default function GrabberApp() {
       {/* Main content */}
       <main className="flex-1 px-4 py-5 w-full space-y-4">
         {/* Hero — pixel wordmark */}
-        <div className="text-center pb-0.5">
+        <div className="text-center pt-0.5 pb-1">
           <PixelWordmark />
-        </div>
-
-        {/* Mode switcher — keeps Upload & Process 1 tap away without crowding downloads */}
-        <div className="grid grid-cols-2 gap-2" role="tablist" aria-label="Mode">
-          <button
-            role="tab"
-            aria-selected={activeTab === 'download'}
-            onClick={() => setActiveTab('download')}
-            className={`h-9 px-3 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
-              activeTab === 'download' ? 'raised-sel' : 'raised'
-            }`}
-          >
-            <Download size={13} /> Download
-          </button>
-          <button
-            role="tab"
-            aria-selected={activeTab === 'editor'}
-            onClick={() => setActiveTab('editor')}
-            className={`h-9 px-3 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
-              activeTab === 'editor' ? 'raised-sel' : 'raised'
-            }`}
-          >
-            <Sliders size={13} /> Local Editor
-          </button>
         </div>
 
         {activeTab === 'editor' ? (
@@ -2272,13 +2275,13 @@ export default function GrabberApp() {
                 }`}
               />
               {url.trim() && (
-                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
                   {(() => {
                     const badge = detectPlatformBadge(url)
                     if (!badge) return null
                     return (
                       <span
-                        className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white leading-none"
+                        className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white leading-none border border-white/20"
                         style={{ background: badge.bg }}
                       >
                         {badge.label}
@@ -2331,29 +2334,15 @@ export default function GrabberApp() {
             </div>
           )}
 
-          <div className="flex gap-2">
-            {/* Fetch — PRIMARY action: accented console-blue raised button */}
-            <button
-              onClick={() => fetchInfo(url)}
-              disabled={!url.trim() || loading}
-              className="flex-1 h-10 px-4 raised-accent text-sm transition-colors flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-            >
-              {loading ? <Loader size={16} className="animate-spin" /> : <Download size={16} />}
-              {loading ? 'Fetching…' : 'Fetch'}
-            </button>
-            {/* Reload — only shown once there is active state to clear */}
-            {(url.trim() || videos.length > 0 || feed.length > 0) && (
-              <button
-                onClick={handleReload}
-                disabled={loading}
-                className="h-10 w-10 grid place-items-center raised disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                title="Start over — clear & paste new link"
-                aria-label="Start over — clear and paste new link"
-              >
-                <RefreshCw size={17} />
-              </button>
-            )}
-          </div>
+          {/* Fetch — clean full-width primary CTA */}
+          <button
+            onClick={() => fetchInfo(url)}
+            disabled={!url.trim() || loading}
+            className="w-full h-10 px-4 raised-accent text-sm transition-colors flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+          >
+            {loading ? <Loader size={16} className="animate-spin" /> : <Download size={16} />}
+            {loading ? 'Fetching…' : 'Fetch'}
+          </button>
         </div>
 
         {/* Error */}
@@ -2520,8 +2509,8 @@ export default function GrabberApp() {
 
         {/* Downloads — video jobs and photo/carousel jobs in one list, newest first. */}
         {feed.length > 0 && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
+          <div className="pt-2 space-y-3">
+            <div className="flex items-center justify-between px-0.5">
               <h3 className="pixel-head text-xs font-bold uppercase tracking-[0.24em]">Downloads</h3>
               {/* Only terminal jobs are clearable — converting/subtitling are
                   still active work, not "completed". */}
@@ -2585,56 +2574,47 @@ export default function GrabberApp() {
                 className="panel p-3 animate-fade-in"
               >
                 <ScanBanner thumbnail={dl.thumbnail} mode={scan.mode} pct={scan.pct} chip={scan.chip} />
-                <div className="mt-3 flex gap-3 items-start">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-start justify-between gap-2">
+                <div className="mt-2.5 px-0.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-2">
                       {/* Receipt, not headline — match the result card's demoted
                           title treatment, single line. */}
-                      <p className="text-sm font-normal text-text-secondary truncate">{dl.title}</p>
-                      {/* mr-1 lines this 32px control's center up with the 40px
-                          icon button at the card's right edge below. */}
-                      <div className="flex items-start gap-0.5 flex-shrink-0 mr-1">
-                        {/* Done state is shown inline in the status line below —
-                            no corner icon, so the card has one clear signal. */}
+                      <p className="text-[13px] font-semibold text-text-primary truncate leading-snug">{dl.title}</p>
+                      <div className="flex items-center gap-0.5 flex-shrink-0 -mr-1">
                         {dl.status === 'error' && (
-                          <span className="h-8 w-8 grid place-items-center" title="Failed">
-                            <AlertCircle size={16} className="text-danger" />
+                          <span className="h-7 w-7 grid place-items-center" title="Failed">
+                            <AlertCircle size={15} className="text-danger" />
                           </span>
                         )}
-                        {/* Cancel: while anything active (download or client-side processing) */}
                         {busy && (
                           <button
                             onClick={() => handleCancelDownload(dl.id)}
-                            className="h-8 w-8 grid place-items-center rounded-md text-text-muted hover:text-danger hover:bg-danger/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50"
+                            className="h-7 w-7 grid place-items-center text-text-muted hover:text-danger hover:bg-danger/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50"
                             title="Cancel download"
                             aria-label="Cancel download"
                           >
-                            <X size={16} />
+                            <X size={15} />
                           </button>
                         )}
-                        {/* Remove: once terminal, no active work */}
                         {!busy && (
                           <button
                             onClick={() => removeDownload(dl.id)}
-                            className="h-8 w-8 grid place-items-center rounded-md text-text-muted hover:text-text-primary hover:bg-surface-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                            className="h-7 w-7 grid place-items-center text-text-muted hover:text-text-primary hover:bg-surface-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                             title="Remove from list"
                             aria-label="Remove from list"
                           >
-                            <X size={16} />
+                            <X size={15} />
                           </button>
                         )}
                       </div>
                     </div>
 
-                    {/* "Downloaded", not "Saved" — at this point the file is only
-                        fetched (server + browser memory); nothing persists to the
-                        device until the user taps Share / Save file. */}
                     {dl.status === 'done' && !busy ? (
-                      <p className="text-xs text-text-secondary mt-1">
-                        Downloaded · {dl.formatLabel}{dl.totalSize ? ` · ${dl.totalSize}` : ''}{dl.tweetCardActive ? ' · Tweet Card 9:16' : ''}
+                      <p className="text-xs text-text-secondary mt-0.5">
+                        {dl.formatLabel}{dl.totalSize ? ` · ${dl.totalSize}` : ''}{dl.tweetCardActive ? ' · Tweet Card 9:16' : ''}
                       </p>
                     ) : (
-                      <p className="text-xs text-text-muted mt-1">{dl.formatLabel}</p>
+                      <p className="text-xs text-text-muted mt-0.5">{dl.formatLabel}</p>
                     )}
 
                     {active && (() => {
@@ -2691,33 +2671,68 @@ export default function GrabberApp() {
                   </div>
                 </div>
 
-                {/* Action area sits OUTSIDE the thumbnail row — full card width,
-                    12px below the status line. */}
-                {/* Buttons only once nothing is in flight — while processing or
-                    preparing, the banner and status line show the progress. */}
-                {dl.status === 'done' && !device && prep === undefined && (
-                  <div className="mt-3 space-y-2">
-                        {dl.directOnly ? (
-                          // File too big for in-memory share — direct download to Files only.
-                          <div className="space-y-2">
+                {/* Action area — clear #1 blue CTA on top, aligned secondary row below */}
+                {dl.status === 'done' && !device && prep === undefined && (() => {
+                  const hasCardOption = Boolean(
+                    dl.tweetCard && webCodecsSupported && !dl.directOnly && (fileReady[dl.id] || !dl.direct),
+                  )
+                  return (
+                    <div className="mt-3 space-y-2">
+                      {dl.directOnly ? (
+                        <div className="space-y-1.5">
+                          <button
+                            onClick={() => triggerFileDownload(dl.id, dl.fileName || 'download')}
+                            className="w-full h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                          >
+                            Save file
+                          </button>
+                          <p className="text-xs text-text-muted text-center">
+                            Too large for Photos — saves to Files instead
+                          </p>
+                        </div>
+                      ) : canShare && fileReady[dl.id] ? (
+                        hasCardOption ? (
+                          <>
                             <button
-                              onClick={() => triggerFileDownload(dl.id, dl.fileName || 'download')}
-                              className="w-full h-10 px-4 raised text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                              onClick={() => handleSaveToPhotos(dl.id, dl.fileName || 'download')}
+                              className="w-full h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                             >
-                              Save file
+                              {isIOS() ? 'Save to Photos' : 'Share'}
                             </button>
-                            <p className="text-xs text-text-muted text-center">
-                              File too large for Save to Photos — saves to Files app instead
-                            </p>
-                          </div>
-                        ) : canShare && fileReady[dl.id] ? (
-                          // One primary action (blue family — green is reserved for
-                          // the done indicator), file export demoted to an icon.
-                          // "Save to Photos" is iOS vocabulary; elsewhere say Share.
+                            <div className="flex gap-2">
+                              {dl.tweetCardActive && rawFileCache.current[dl.id] ? (
+                                <button
+                                  onClick={() => handleRestoreOriginal(dl)}
+                                  className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                >
+                                  <RotateCcw size={13} />
+                                  <span>Original Video</span>
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => handleRenderTweetCard(dl)}
+                                  className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                  title="Render this X video inside a 9:16 dark Tweet Card"
+                                >
+                                  <RectangleVertical size={13} />
+                                  <span>Tweet Card (9:16)</span>
+                                </button>
+                              )}
+                              <button
+                                onClick={() => handleDirectDownload(dl.id, dl.fileName || 'download')}
+                                className="h-9 w-9 grid place-items-center raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                title="Save file"
+                                aria-label="Save file"
+                              >
+                                <Download size={15} />
+                              </button>
+                            </div>
+                          </>
+                        ) : (
                           <div className="flex gap-2">
                             <button
                               onClick={() => handleSaveToPhotos(dl.id, dl.fileName || 'download')}
-                              className="flex-1 h-10 px-4 raised text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                              className="flex-1 h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                             >
                               {isIOS() ? 'Save to Photos' : 'Share'}
                             </button>
@@ -2730,49 +2745,47 @@ export default function GrabberApp() {
                               <Download size={16} />
                             </button>
                           </div>
-                        ) : canShare && !fileReady[dl.id] && !dl.direct ? (
-                          <button
-                            onClick={() => prefetchFile(dl.id, dl.fileName || 'download')}
-                            className="w-full h-10 px-4 raised text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                          >
-                            Retry Prepare
-                          </button>
-                        ) : (
+                        )
+                      ) : canShare && !fileReady[dl.id] && !dl.direct ? (
+                        <button
+                          onClick={() => prefetchFile(dl.id, dl.fileName || 'download')}
+                          className="w-full h-10 px-4 raised text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                        >
+                          Retry Prepare
+                        </button>
+                      ) : (
+                        <>
                           <button
                             onClick={() => handleDirectDownload(dl.id, dl.fileName || 'download')}
-                            className="w-full h-10 px-4 raised text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                            className="w-full h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                           >
                             Save file
                           </button>
-                        )}
-                        {dl.tweetCard && webCodecsSupported && !dl.directOnly && (fileReady[dl.id] || !dl.direct) && (
-                          dl.tweetCardActive ? (
-                            <div className="flex items-center justify-between gap-2 px-1 pt-0.5 text-[11px] text-text-secondary">
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-accent">
-                                <RectangleVertical size={12} /> 9:16 Tweet Card ready
-                              </span>
-                              {rawFileCache.current[dl.id] && (
-                                <button
-                                  onClick={() => handleRestoreOriginal(dl)}
-                                  className="inline-flex items-center gap-1 text-text-muted hover:text-text-primary font-bold uppercase tracking-wider text-[10px] transition-colors"
-                                >
-                                  <RotateCcw size={11} /> Original video
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <button
-                              onClick={() => handleRenderTweetCard(dl)}
-                              className="w-full h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                              title="Render this X video inside a 9:16 dark Tweet Card"
-                            >
-                              <RectangleVertical size={14} />
-                              <span>Tweet Card (9:16)</span>
-                            </button>
-                          )
-                        )}
-                  </div>
-                )}
+                          {hasCardOption && (
+                            dl.tweetCardActive && rawFileCache.current[dl.id] ? (
+                              <button
+                                onClick={() => handleRestoreOriginal(dl)}
+                                className="w-full h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                              >
+                                <RotateCcw size={13} />
+                                <span>Original Video</span>
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => handleRenderTweetCard(dl)}
+                                className="w-full h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                title="Render this X video inside a 9:16 dark Tweet Card"
+                              >
+                                <RectangleVertical size={13} />
+                                <span>Tweet Card (9:16)</span>
+                              </button>
+                            )
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
             )})}
           </div>
