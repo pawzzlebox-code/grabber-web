@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  languageDisplayName,
+  mergeFxEnrichmentIntoCard,
   parseSyndicationTweetPayload,
   sanitizeTweetAvatarUrl,
 } from '../lib/twitter-fast.ts'
@@ -167,15 +169,53 @@ test('tweet-card-renderer formatting helpers match X conventions', () => {
   assert.equal(computeTweetCardBitrate(8_000_000), 2_000_000)
 })
 
+test('mergeFxEnrichmentIntoCard populates reposts and Grok translation for non-English tweets', () => {
+  assert.equal(languageDisplayName('es'), 'Spanish')
+  assert.equal(languageDisplayName('ja'), 'Japanese')
+  assert.equal(languageDisplayName('en'), undefined)
+
+  const base = {
+    authorName: 'Fénix',
+    authorHandle: '@fenniixx_',
+    text: 'hola mundo',
+    replies: 39,
+    likes: 14000,
+  }
+  const enriched = mergeFxEnrichmentIntoCard(base, {
+    lang: 'es',
+    replies: 39,
+    retweets: 2500,
+    likes: 14200,
+    translation: {
+      text: 'hello world https://t.co/xyz',
+      source_lang: 'es',
+      target_lang: 'en',
+      source_lang_en: '',
+      provider: 'grok',
+    },
+  })
+  assert.ok(enriched)
+  assert.equal(enriched.retweets, 2500)
+  assert.equal(enriched.likes, 14200)
+  assert.equal(enriched.translatedText, 'hello world')
+  assert.equal(enriched.translatedFrom, 'Spanish')
+})
+
 test('WebCodecs worker and GrabberApp cleanly wire Tweet Card rendering and blob cleanup', () => {
   const processorSrc = fs.readFileSync(path.join(WEB_ROOT, 'lib/webcodecs-processor.ts'), 'utf8')
   assert.match(processorSrc, /renderTweetCardBackdrop/)
   assert.match(processorSrc, /traceRoundedRect/)
   assert.match(processorSrc, /tweetCard\?: TweetCardRenderOptions/)
 
+  const rendererSrc = fs.readFileSync(path.join(WEB_ROOT, 'lib/tweet-card-renderer.ts'), 'utf8')
+  assert.match(rendererSrc, /SVG_REPOST_24/)
+  assert.match(rendererSrc, /drawGrokIcon/)
+  assert.match(rendererSrc, /Translated from/)
+
   const appSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf8')
   assert.match(appSrc, /autoTweetCard:\s*false/)
   assert.match(appSrc, /tweetCardStats:\s*true/)
+  assert.match(appSrc, /translateTweetCard:\s*true/)
   assert.match(appSrc, /handleRenderTweetCard/)
   assert.match(appSrc, /handleRestoreOriginal/)
   assert.match(appSrc, /rawFileCache\.current = \{\}/)

@@ -11,6 +11,8 @@ export interface TweetCardQuoteMeta {
   verifiedType?: TweetVerifiedType
   createdAt?: string
   text: string
+  translatedText?: string
+  translatedFrom?: string
 }
 
 export interface TweetCardMeta {
@@ -20,6 +22,8 @@ export interface TweetCardMeta {
   verifiedType?: TweetVerifiedType
   createdAt?: string
   text: string
+  translatedText?: string
+  translatedFrom?: string
   replies?: number
   retweets?: number
   likes?: number
@@ -76,7 +80,7 @@ export function sanitizeTweetAvatarUrl(rawUrl: unknown): string | undefined {
   return rawUrl.trim().replace(/_(?:normal|bigger)(\.(?:jpe?g|png|webp))$/i, '_200x200$1')
 }
 
-function cleanTweetBodyText(raw: unknown): string {
+export function cleanTweetBodyText(raw: unknown): string {
   if (typeof raw !== 'string') return ''
   return raw
     // Strip trailing t.co media/quote links appended by Twitter
@@ -87,6 +91,77 @@ function cleanTweetBodyText(raw: unknown): string {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .trim()
+}
+
+const NON_TRANSLATABLE_LANGS = new Set(['en', 'und', 'zxx', 'qme', 'qht', 'qst', 'art', 'qam', 'qct'])
+
+export function languageDisplayName(code?: unknown, explicitName?: unknown): string | undefined {
+  if (typeof explicitName === 'string' && explicitName.trim()) {
+    return explicitName.trim().slice(0, 40)
+  }
+  if (typeof code !== 'string') return undefined
+  const clean = code.trim().toLowerCase()
+  if (!clean || NON_TRANSLATABLE_LANGS.has(clean)) return undefined
+  try {
+    const dn = new Intl.DisplayNames(['en'], { type: 'language' })
+    const name = dn.of(clean)
+    if (name && name.toLowerCase() !== clean) return name.slice(0, 40)
+  } catch {}
+  return undefined
+}
+
+export function extractFxTranslation(
+  tw: any,
+  originalText: string,
+): { translatedText?: string; translatedFrom?: string } {
+  const tr = tw?.translation
+  if (!tr || typeof tr !== 'object') return {}
+  const srcLang = typeof tr.source_lang === 'string' ? tr.source_lang.toLowerCase() : (typeof tw?.lang === 'string' ? tw.lang.toLowerCase() : '')
+  if (srcLang === 'en') return {}
+  const cleaned = cleanTweetBodyText(tr.text).slice(0, 600)
+  if (!cleaned || cleaned.toLowerCase() === originalText.trim().toLowerCase()) return {}
+  return {
+    translatedText: cleaned,
+    translatedFrom: languageDisplayName(srcLang, tr.source_lang_en),
+  }
+}
+
+/**
+ * Enrich a syndication-parsed TweetCardMeta with FxTwitter fields that
+ * Twitter's syndication endpoint omits (exact `retweets` count and Grok
+ * English `translation` for non-English tweets).
+ */
+export function mergeFxEnrichmentIntoCard(
+  card: TweetCardMeta | undefined,
+  fxTw: any,
+): TweetCardMeta | undefined {
+  if (!card || !fxTw || typeof fxTw !== 'object') return card
+  const tr = extractFxTranslation(fxTw, card.text)
+  const replies = typeof fxTw.replies === 'number' && fxTw.replies >= 0 ? fxTw.replies : card.replies
+  const retweets = typeof fxTw.retweets === 'number' && fxTw.retweets >= 0 ? fxTw.retweets : card.retweets
+  const likes = typeof fxTw.likes === 'number' && fxTw.likes >= 0 ? fxTw.likes : card.likes
+
+  let quote = card.quote
+  if (quote && fxTw.quote && typeof fxTw.quote === 'object') {
+    const qTr = extractFxTranslation(fxTw.quote, quote.text)
+    if (qTr.translatedText) {
+      quote = {
+        ...quote,
+        translatedText: qTr.translatedText,
+        translatedFrom: qTr.translatedFrom,
+      }
+    }
+  }
+
+  return {
+    ...card,
+    replies,
+    retweets,
+    likes,
+    translatedText: tr.translatedText ?? card.translatedText,
+    translatedFrom: tr.translatedFrom ?? card.translatedFrom,
+    quote,
+  }
 }
 
 function parseSyndicationVerified(user: any): TweetVerifiedType | undefined {

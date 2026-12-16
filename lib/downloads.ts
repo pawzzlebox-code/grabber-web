@@ -10,8 +10,11 @@ import { ipConcurrency, pickFallbackProxy, redactProxyUrl } from './rate-limit'
 import { analytics } from './analytics'
 import { mintStreamToken } from './turnstile'
 import {
+  cleanTweetBodyText,
   displayHeight,
+  extractFxTranslation,
   isTrustedTwitterCdnUrl,
+  mergeFxEnrichmentIntoCard,
   parseSyndicationTweetPayload,
   parseVariantDimensions,
   sanitizeTweetAvatarUrl,
@@ -436,190 +439,21 @@ function attachStreamTokens(videos: VideoInfo[]): VideoInfo[] {
 }
 
 /**
- * Parse video/GIF media items from api.fxtwitter.com JSON (handles EU-withheld,
- * geo-blocked, and age-gated tweets that X's EU edge tombstones).
+ * Fetch raw tweet payload from api.fxtwitter.com/i/status/<id>/en.
+ * Using `/en` returns exact `retweets` (omitted by syndication) plus X's own
+ * Grok English translation on non-English tweets, with zero overhead on English.
  */
-async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo[] | 'no_video' | null> {
+async function fetchFxTwitterTweet(tweetId: string, timeoutMs = 3500): Promise<any | null> {
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), 3500)
+  const timer = setTimeout(() => ac.abort(), timeoutMs)
   try {
-    const res = await fetch(`https://api.fxtwitter.com/i/status/${tweetId}`, {
+    const res = await fetch(`https://api.fxtwitter.com/i/status/${tweetId}/en`, {
       headers: { 'User-Agent': 'Grabber/1.0' },
       signal: ac.signal,
     })
     if (!res.ok) return null
     const payload = await res.json() as any
-    const tw = payload?.tweet
-    if (!tw) return null
-
-    const collectVideos = (t: any): any[] => {
-      const m = t?.media
-      if (!m) return []
-      if (Array.isArray(m.videos) && m.videos.length > 0) return m.videos
-      if (Array.isArray(m.all)) {
-        return m.all.filter((item: any) => item && (item.type === 'video' || item.type === 'gif'))
-      }
-      return []
-    }
-
-    let targetTweet = tw
-    let videoMedia = collectVideos(tw)
-    if (videoMedia.length === 0 && tw.quote) {
-      const qv = collectVideos(tw.quote)
-      if (qv.length > 0) {
-        targetTweet = tw.quote
-        videoMedia = qv
-      }
-    }
-
-    if (videoMedia.length === 0) {
-      const hasPhotos =
-        (Array.isArray(tw.media?.photos) && tw.media.photos.length > 0) ||
-        (Array.isArray(tw.quote?.media?.photos) && tw.quote.media.photos.length > 0)
-      return hasPhotos ? 'no_video' : null
-    }
-
-    const screenName = targetTweet.author?.screen_name
-      ? `@${String(targetTweet.author.screen_name).replace(/^@/, '')}`
-      : undefined
-    const uploader = screenName || targetTweet.author?.name || undefined
-    const rawText = typeof targetTweet.text === 'string'
-      ? targetTweet.text.replace(/\s*https:\/\/t\.co\/\w+\s*$/g, '').trim()
-      : ''
-    let uploadDate: string | undefined
-    if (typeof targetTweet.created_timestamp === 'number' && targetTweet.created_timestamp > 0) {
-      uploadDate = new Date(targetTweet.created_timestamp * 1000).toISOString().slice(0, 10).replace(/-/g, '')
-    }
-
-    const parseFxVerified = (author: any): TweetVerifiedType | undefined => {
-      const t = typeof author?.verification?.type === 'string' ? author.verification.type.toLowerCase() : ''
-      if (t === 'business') return 'gold'
-      if (t === 'government') return 'gray'
-      if (author?.verification?.verified) return 'blue'
-      return undefined
-    }
-    const cleanFxText = (raw: unknown): string =>
-      typeof raw === 'string'
-        ? raw.replace(/(?:\s*https:\/\/t\.co\/\w+)+\s*$/g, '').trim()
-        : ''
-    const videoInQuote = targetTweet !== tw
-    const fxCard: TweetCardMeta | undefined = tw.author
-      ? {
-          authorName: String(tw.author.name || tw.author.screen_name || 'X User').slice(0, 80),
-          authorHandle: tw.author.screen_name ? `@${String(tw.author.screen_name).replace(/^@/, '')}`.slice(0, 50) : '',
-          avatarUrl: sanitizeTweetAvatarUrl(tw.author.avatar_url),
-          verifiedType: parseFxVerified(tw.author),
-          createdAt: typeof tw.created_timestamp === 'number' && tw.created_timestamp > 0
-            ? new Date(tw.created_timestamp * 1000).toISOString()
-            : (typeof tw.created_at === 'string' ? tw.created_at : undefined),
-          text: cleanFxText(tw.text).slice(0, 600),
-          replies: typeof tw.replies === 'number' && tw.replies >= 0 ? tw.replies : undefined,
-          retweets: typeof tw.retweets === 'number' && tw.retweets >= 0 ? tw.retweets : undefined,
-          likes: typeof tw.likes === 'number' && tw.likes >= 0 ? tw.likes : undefined,
-          quote: tw.quote?.author
-            ? {
-                authorName: String(tw.quote.author.name || tw.quote.author.screen_name || 'X User').slice(0, 80),
-                authorHandle: tw.quote.author.screen_name ? `@${String(tw.quote.author.screen_name).replace(/^@/, '')}`.slice(0, 50) : '',
-                avatarUrl: sanitizeTweetAvatarUrl(tw.quote.author.avatar_url),
-                verifiedType: parseFxVerified(tw.quote.author),
-                createdAt: typeof tw.quote.created_timestamp === 'number' && tw.quote.created_timestamp > 0
-                  ? new Date(tw.quote.created_timestamp * 1000).toISOString()
-                  : (typeof tw.quote.created_at === 'string' ? tw.quote.created_at : undefined),
-                text: cleanFxText(tw.quote.text).slice(0, 600),
-              }
-            : undefined,
-          videoInQuote: videoInQuote || undefined,
-        }
-      : undefined
-
-    const videos: VideoInfo[] = []
-    for (let i = 0; i < videoMedia.length; i++) {
-      const m = videoMedia[i]
-      const isGif = m.type === 'gif'
-      const fbW = typeof m.width === 'number' ? m.width : 0
-      const fbH = typeof m.height === 'number' ? m.height : 0
-      const fbMinor = fbW > 0 && fbH > 0 ? Math.min(fbW, fbH) : (fbH || fbW)
-
-      const rawVariants: any[] = Array.isArray(m.variants)
-        ? m.variants
-        : (Array.isArray(m.formats) ? m.formats : [])
-
-      const mp4s = rawVariants
-        .filter((v) => v && isTrustedTwitterCdnUrl(v.url) && (v.content_type === 'video/mp4' || v.container === 'mp4'))
-        .map((v) => {
-          const parsed = parseVariantDimensions(v.url)
-          const minorDim = parsed.minorDim || fbMinor
-          const rawHeight = parsed.rawHeight || fbH || minorDim
-          return {
-            url: v.url as string,
-            bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
-            minorDim,
-            rawHeight,
-          }
-        })
-        .sort((a, b) => (b.minorDim - a.minorDim) || (b.bitrate - a.bitrate))
-
-      if (mp4s.length === 0 && isTrustedTwitterCdnUrl(m.url)) {
-        const parsed = parseVariantDimensions(m.url)
-        const minorDim = parsed.minorDim || fbMinor
-        const rawHeight = parsed.rawHeight || fbH || minorDim
-        mp4s.push({
-          url: m.url,
-          bitrate: 0,
-          minorDim,
-          rawHeight,
-        })
-      }
-      if (mp4s.length === 0) return null
-
-      const seen = new Set<string>()
-      const formats: VideoInfo['formats'] = []
-      for (const v of mp4s) {
-        if (isGif || v.minorDim >= 360) {
-          const label = isGif
-            ? (v.minorDim > 0 ? `GIF · ${v.minorDim}p` : 'GIF')
-            : displayHeight(v.minorDim)
-          if (!seen.has(label)) {
-            seen.add(label)
-            formats.push({
-              formatId: v.rawHeight > 0 ? `b[height<=${v.rawHeight}]` : 'b',
-              label,
-              ext: 'mp4',
-              directUrl: v.url,
-            })
-          }
-        }
-      }
-      if (formats.length > 0) {
-        formats[0] = { ...formats[0], formatId: 'b', best: true, directUrl: mp4s[0].url }
-      } else {
-        const fallbackLabel = mp4s[0].minorDim > 0 ? displayHeight(mp4s[0].minorDim) : 'Best Quality'
-        formats.push({
-          formatId: 'b',
-          label: fallbackLabel,
-          ext: 'mp4',
-          best: true,
-          directUrl: mp4s[0].url,
-        })
-      }
-
-      const durSec = typeof m.duration === 'number' && m.duration > 0 ? Math.round(m.duration) : 0
-      const cleanTitle = rawText || (screenName ? `${screenName} video` : `X video ${i + 1}`)
-      videos.push({
-        id: videoMedia.length > 1 ? `${tweetId}_${i + 1}` : tweetId,
-        title: cleanTitle.slice(0, 180),
-        thumbnail: typeof m.thumbnail_url === 'string' ? m.thumbnail_url : '',
-        duration: durSec,
-        formats,
-        url,
-        playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
-        uploader,
-        uploadDate,
-        tweetCard: fxCard,
-      })
-    }
-
-    return videos.length > 0 ? videos : null
+    return payload?.tweet || null
   } catch {
     return null
   } finally {
@@ -628,14 +462,195 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
 }
 
 /**
+ * Parse video/GIF media items from an api.fxtwitter.com `tweet` object (handles
+ * EU-withheld, geo-blocked, and age-gated tweets that X's EU edge tombstones).
+ */
+function parseFxTwitterTweet(tw: any, tweetId: string, url: string): VideoInfo[] | 'no_video' | null {
+  if (!tw) return null
+
+  const collectVideos = (t: any): any[] => {
+    const m = t?.media
+    if (!m) return []
+    if (Array.isArray(m.videos) && m.videos.length > 0) return m.videos
+    if (Array.isArray(m.all)) {
+      return m.all.filter((item: any) => item && (item.type === 'video' || item.type === 'gif'))
+    }
+    return []
+  }
+
+  let targetTweet = tw
+  let videoMedia = collectVideos(tw)
+  if (videoMedia.length === 0 && tw.quote) {
+    const qv = collectVideos(tw.quote)
+    if (qv.length > 0) {
+      targetTweet = tw.quote
+      videoMedia = qv
+    }
+  }
+
+  if (videoMedia.length === 0) {
+    const hasPhotos =
+      (Array.isArray(tw.media?.photos) && tw.media.photos.length > 0) ||
+      (Array.isArray(tw.quote?.media?.photos) && tw.quote.media.photos.length > 0)
+    return hasPhotos ? 'no_video' : null
+  }
+
+  const screenName = targetTweet.author?.screen_name
+    ? `@${String(targetTweet.author.screen_name).replace(/^@/, '')}`
+    : undefined
+  const uploader = screenName || targetTweet.author?.name || undefined
+  const rawText = cleanTweetBodyText(targetTweet.text)
+  let uploadDate: string | undefined
+  if (typeof targetTweet.created_timestamp === 'number' && targetTweet.created_timestamp > 0) {
+    uploadDate = new Date(targetTweet.created_timestamp * 1000).toISOString().slice(0, 10).replace(/-/g, '')
+  }
+
+  const parseFxVerified = (author: any): TweetVerifiedType | undefined => {
+    const t = typeof author?.verification?.type === 'string' ? author.verification.type.toLowerCase() : ''
+    if (t === 'business') return 'gold'
+    if (t === 'government') return 'gray'
+    if (author?.verification?.verified) return 'blue'
+    return undefined
+  }
+  const outerText = cleanTweetBodyText(tw.text).slice(0, 600)
+  const outerTr = extractFxTranslation(tw, outerText)
+  const quoteText = tw.quote ? cleanTweetBodyText(tw.quote.text).slice(0, 600) : ''
+  const quoteTr = tw.quote ? extractFxTranslation(tw.quote, quoteText) : {}
+  const videoInQuote = targetTweet !== tw
+  const fxCard: TweetCardMeta | undefined = tw.author
+    ? {
+        authorName: String(tw.author.name || tw.author.screen_name || 'X User').slice(0, 80),
+        authorHandle: tw.author.screen_name ? `@${String(tw.author.screen_name).replace(/^@/, '')}`.slice(0, 50) : '',
+        avatarUrl: sanitizeTweetAvatarUrl(tw.author.avatar_url),
+        verifiedType: parseFxVerified(tw.author),
+        createdAt: typeof tw.created_timestamp === 'number' && tw.created_timestamp > 0
+          ? new Date(tw.created_timestamp * 1000).toISOString()
+          : (typeof tw.created_at === 'string' ? tw.created_at : undefined),
+        text: outerText,
+        translatedText: outerTr.translatedText,
+        translatedFrom: outerTr.translatedFrom,
+        replies: typeof tw.replies === 'number' && tw.replies >= 0 ? tw.replies : undefined,
+        retweets: typeof tw.retweets === 'number' && tw.retweets >= 0 ? tw.retweets : undefined,
+        likes: typeof tw.likes === 'number' && tw.likes >= 0 ? tw.likes : undefined,
+        quote: tw.quote?.author
+          ? {
+              authorName: String(tw.quote.author.name || tw.quote.author.screen_name || 'X User').slice(0, 80),
+              authorHandle: tw.quote.author.screen_name ? `@${String(tw.quote.author.screen_name).replace(/^@/, '')}`.slice(0, 50) : '',
+              avatarUrl: sanitizeTweetAvatarUrl(tw.quote.author.avatar_url),
+              verifiedType: parseFxVerified(tw.quote.author),
+              createdAt: typeof tw.quote.created_timestamp === 'number' && tw.quote.created_timestamp > 0
+                ? new Date(tw.quote.created_timestamp * 1000).toISOString()
+                : (typeof tw.quote.created_at === 'string' ? tw.quote.created_at : undefined),
+              text: quoteText,
+              translatedText: quoteTr.translatedText,
+              translatedFrom: quoteTr.translatedFrom,
+            }
+          : undefined,
+        videoInQuote: videoInQuote || undefined,
+      }
+    : undefined
+
+  const videos: VideoInfo[] = []
+  for (let i = 0; i < videoMedia.length; i++) {
+    const m = videoMedia[i]
+    const isGif = m.type === 'gif'
+    const fbW = typeof m.width === 'number' ? m.width : 0
+    const fbH = typeof m.height === 'number' ? m.height : 0
+    const fbMinor = fbW > 0 && fbH > 0 ? Math.min(fbW, fbH) : (fbH || fbW)
+
+    const rawVariants: any[] = Array.isArray(m.variants)
+      ? m.variants
+      : (Array.isArray(m.formats) ? m.formats : [])
+
+    const mp4s = rawVariants
+      .filter((v) => v && isTrustedTwitterCdnUrl(v.url) && (v.content_type === 'video/mp4' || v.container === 'mp4'))
+      .map((v) => {
+        const parsed = parseVariantDimensions(v.url)
+        const minorDim = parsed.minorDim || fbMinor
+        const rawHeight = parsed.rawHeight || fbH || minorDim
+        return {
+          url: v.url as string,
+          bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
+          minorDim,
+          rawHeight,
+        }
+      })
+      .sort((a, b) => (b.minorDim - a.minorDim) || (b.bitrate - a.bitrate))
+
+    if (mp4s.length === 0 && isTrustedTwitterCdnUrl(m.url)) {
+      const parsed = parseVariantDimensions(m.url)
+      const minorDim = parsed.minorDim || fbMinor
+      const rawHeight = parsed.rawHeight || fbH || minorDim
+      mp4s.push({
+        url: m.url,
+        bitrate: 0,
+        minorDim,
+        rawHeight,
+      })
+    }
+    if (mp4s.length === 0) return null
+
+    const seen = new Set<string>()
+    const formats: VideoInfo['formats'] = []
+    for (const v of mp4s) {
+      if (isGif || v.minorDim >= 360) {
+        const label = isGif
+          ? (v.minorDim > 0 ? `GIF · ${v.minorDim}p` : 'GIF')
+          : displayHeight(v.minorDim)
+        if (!seen.has(label)) {
+          seen.add(label)
+          formats.push({
+            formatId: v.rawHeight > 0 ? `b[height<=${v.rawHeight}]` : 'b',
+            label,
+            ext: 'mp4',
+            directUrl: v.url,
+          })
+        }
+      }
+    }
+    if (formats.length > 0) {
+      formats[0] = { ...formats[0], formatId: 'b', best: true, directUrl: mp4s[0].url }
+    } else {
+      const fallbackLabel = mp4s[0].minorDim > 0 ? displayHeight(mp4s[0].minorDim) : 'Best Quality'
+      formats.push({
+        formatId: 'b',
+        label: fallbackLabel,
+        ext: 'mp4',
+        best: true,
+        directUrl: mp4s[0].url,
+      })
+    }
+
+    const durSec = typeof m.duration === 'number' && m.duration > 0 ? Math.round(m.duration) : 0
+    const cleanTitle = rawText || (screenName ? `${screenName} video` : `X video ${i + 1}`)
+    videos.push({
+      id: videoMedia.length > 1 ? `${tweetId}_${i + 1}` : tweetId,
+      title: cleanTitle.slice(0, 180),
+      thumbnail: typeof m.thumbnail_url === 'string' ? m.thumbnail_url : '',
+      duration: durSec,
+      formats,
+      url,
+      playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
+      uploader,
+      uploadDate,
+      tweetCard: fxCard,
+    })
+  }
+
+  return videos.length > 0 ? videos : null
+}
+
+/**
  * Fast-path (~250ms) metadata lookup for X/Twitter video tweets using Twitter's
- * public syndication JSON endpoint (including direct quote-tweet media parsing),
- * with automatic api.fxtwitter.com fallback for EU-withheld / age-gated tweets.
+ * public syndication JSON endpoint in parallel with api.fxtwitter.com (/en) so
+ * every Tweet Card gets exact repost counts + Grok English translation with
+ * minimal latency, plus seamless fallback for EU-withheld / age-gated tweets.
  */
 async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video' | null> {
   const tweetId = extractTweetId(url)
   if (!tweetId) return null
 
+  const fxPromise = fetchFxTwitterTweet(tweetId, 3500)
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), 2500)
   try {
@@ -644,15 +659,33 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
       headers: { 'User-Agent': 'Mozilla/5.0' },
       signal: ac.signal,
     })
-    if (!res.ok) return await tryFxTwitterInfo(tweetId, url)
+    if (!res.ok) return parseFxTwitterTweet(await fxPromise, tweetId, url)
     const data = await res.json() as any
     const parsed = parseSyndicationTweetPayload(data, tweetId, url)
     if (parsed === 'fallback_fx') {
-      return await tryFxTwitterInfo(tweetId, url)
+      return parseFxTwitterTweet(await fxPromise, tweetId, url)
+    }
+    if (Array.isArray(parsed)) {
+      // Wait briefly for the parallel FxTwitter response so retweets + Grok
+      // English translation are attached without blocking slow outliers.
+      let enrichTimer: ReturnType<typeof setTimeout> | null = null
+      const fxTw = await Promise.race([
+        fxPromise,
+        new Promise<null>((resolve) => {
+          enrichTimer = setTimeout(() => resolve(null), 1200)
+        }),
+      ])
+      if (enrichTimer) clearTimeout(enrichTimer)
+      if (fxTw) {
+        return parsed.map((v) => ({
+          ...v,
+          tweetCard: mergeFxEnrichmentIntoCard(v.tweetCard, fxTw),
+        }))
+      }
     }
     return parsed
   } catch {
-    return await tryFxTwitterInfo(tweetId, url)
+    return parseFxTwitterTweet(await fxPromise, tweetId, url)
   } finally {
     clearTimeout(timer)
   }
