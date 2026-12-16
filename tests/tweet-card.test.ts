@@ -14,6 +14,7 @@ import {
   formatCompactCount,
   formatRelativeTweetAge,
   wrapMeasuredLines,
+  wrapMeasuredLinesInfo,
 } from '../lib/tweet-card-renderer.ts'
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -177,28 +178,53 @@ test('mergeFxEnrichmentIntoCard populates reposts and Grok translation for non-E
   const base = {
     authorName: 'Fénix',
     authorHandle: '@fenniixx_',
-    text: 'hola mundo',
+    text: 'hola mundo...',
     replies: 39,
     likes: 14000,
+    quote: {
+      authorName: 'The Kobeissi Letter',
+      authorHandle: '@KobeissiLetter',
+      text: 'BREAKING: short truncated preview....',
+    },
   }
   const enriched = mergeFxEnrichmentIntoCard(base, {
     lang: 'es',
+    text: 'hola mundo completo sin recortar',
     replies: 39,
     retweets: 2500,
     likes: 14200,
     translation: {
-      text: 'hello world https://t.co/xyz',
+      text: 'hello full untruncated world https://t.co/xyz',
       source_lang: 'es',
       target_lang: 'en',
       source_lang_en: '',
       provider: 'grok',
     },
+    quote: {
+      text: 'BREAKING: full 4-paragraph Note Tweet text that is much longer than the truncated syndication preview.',
+    },
   })
   assert.ok(enriched)
+  assert.equal(enriched.text, 'hola mundo completo sin recortar')
   assert.equal(enriched.retweets, 2500)
   assert.equal(enriched.likes, 14200)
-  assert.equal(enriched.translatedText, 'hello world')
+  assert.equal(enriched.translatedText, 'hello full untruncated world')
   assert.equal(enriched.translatedFrom, 'Spanish')
+  assert.equal(
+    enriched.quote?.text,
+    'BREAKING: full 4-paragraph Note Tweet text that is much longer than the truncated syndication preview.',
+  )
+})
+
+test('wrapMeasuredLinesInfo reports truncation cleanly for adaptive long tweets', () => {
+  const mono = (s: string) => s.length * 10
+  const full = wrapMeasuredLinesInfo('line one\n\nline two', 200, mono, 10, false)
+  assert.equal(full.truncated, false)
+  assert.deepEqual(full.lines, ['line one', '', 'line two'])
+
+  const clipped = wrapMeasuredLinesInfo('one two three four five six seven eight', 80, mono, 2, false)
+  assert.equal(clipped.truncated, true)
+  assert.equal(clipped.lines.length, 2)
 })
 
 test('WebCodecs worker and GrabberApp cleanly wire Tweet Card rendering and blob cleanup', () => {
@@ -211,11 +237,13 @@ test('WebCodecs worker and GrabberApp cleanly wire Tweet Card rendering and blob
   assert.match(rendererSrc, /SVG_REPOST_24/)
   assert.match(rendererSrc, /drawGrokIcon/)
   assert.match(rendererSrc, /Translated from/)
+  assert.match(rendererSrc, /Show more/)
 
   const appSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf8')
   assert.match(appSrc, /autoTweetCard:\s*false/)
   assert.match(appSrc, /tweetCardStats:\s*true/)
   assert.match(appSrc, /translateTweetCard:\s*true/)
+  assert.match(appSrc, /expandTweetText:\s*true/)
   assert.match(appSrc, /handleRenderTweetCard/)
   assert.match(appSrc, /handleRestoreOriginal/)
   assert.match(appSrc, /rawFileCache\.current = \{\}/)

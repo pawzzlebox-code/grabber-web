@@ -57,6 +57,8 @@ export interface ParsedTwitterVideo {
   tweetCard?: TweetCardMeta
 }
 
+const MAX_TWEET_TEXT_CHARS = 2000
+
 const STD_HEIGHTS = [144, 240, 360, 480, 540, 720, 1080, 1440, 2160, 4320]
 
 /**
@@ -126,7 +128,7 @@ export function extractFxTranslation(
   if (!tr || typeof tr !== 'object') return {}
   const srcLang = typeof tr.source_lang === 'string' ? tr.source_lang.toLowerCase() : (typeof tw?.lang === 'string' ? tw.lang.toLowerCase() : '')
   if (srcLang === 'en') return {}
-  const cleaned = cleanTweetBodyText(tr.text).slice(0, 600)
+  const cleaned = cleanTweetBodyText(tr.text).slice(0, MAX_TWEET_TEXT_CHARS)
   if (!cleaned || cleaned.toLowerCase() === originalText.trim().toLowerCase()) return {}
   return {
     translatedText: cleaned,
@@ -136,33 +138,38 @@ export function extractFxTranslation(
 
 /**
  * Enrich a syndication-parsed TweetCardMeta with FxTwitter fields that
- * Twitter's syndication endpoint omits (exact `retweets` count and Grok
- * English `translation` for non-English tweets).
+ * Twitter's syndication endpoint omits or truncates: exact `retweets` count,
+ * full untruncated Note Tweet text (outer + quoted), and Grok English
+ * `translation` for non-English tweets.
  */
 export function mergeFxEnrichmentIntoCard(
   card: TweetCardMeta | undefined,
   fxTw: any,
 ): TweetCardMeta | undefined {
   if (!card || !fxTw || typeof fxTw !== 'object') return card
-  const tr = extractFxTranslation(fxTw, card.text)
+  const fxText = cleanTweetBodyText(fxTw.text).slice(0, MAX_TWEET_TEXT_CHARS)
+  const fullText = fxText.length > card.text.length ? fxText : card.text
+  const tr = extractFxTranslation(fxTw, fullText)
   const replies = typeof fxTw.replies === 'number' && fxTw.replies >= 0 ? fxTw.replies : card.replies
   const retweets = typeof fxTw.retweets === 'number' && fxTw.retweets >= 0 ? fxTw.retweets : card.retweets
   const likes = typeof fxTw.likes === 'number' && fxTw.likes >= 0 ? fxTw.likes : card.likes
 
   let quote = card.quote
   if (quote && fxTw.quote && typeof fxTw.quote === 'object') {
-    const qTr = extractFxTranslation(fxTw.quote, quote.text)
-    if (qTr.translatedText) {
-      quote = {
-        ...quote,
-        translatedText: qTr.translatedText,
-        translatedFrom: qTr.translatedFrom,
-      }
+    const fxQuoteText = cleanTweetBodyText(fxTw.quote.text).slice(0, MAX_TWEET_TEXT_CHARS)
+    const fullQuoteText = fxQuoteText.length > quote.text.length ? fxQuoteText : quote.text
+    const qTr = extractFxTranslation(fxTw.quote, fullQuoteText)
+    quote = {
+      ...quote,
+      text: fullQuoteText,
+      translatedText: qTr.translatedText ?? quote.translatedText,
+      translatedFrom: qTr.translatedFrom ?? quote.translatedFrom,
     }
   }
 
   return {
     ...card,
+    text: fullText,
     replies,
     retweets,
     likes,
@@ -200,7 +207,7 @@ function buildSyndicationCardMeta(outer: any, videoInQuote: boolean): TweetCardM
       avatarUrl: sanitizeTweetAvatarUrl(qu.profile_image_url_https),
       verifiedType: parseSyndicationVerified(qu),
       createdAt: typeof q.created_at === 'string' ? q.created_at : undefined,
-      text: cleanTweetBodyText(q.text).slice(0, 600),
+      text: cleanTweetBodyText(q.text).slice(0, MAX_TWEET_TEXT_CHARS),
     }
   }
 
@@ -210,7 +217,7 @@ function buildSyndicationCardMeta(outer: any, videoInQuote: boolean): TweetCardM
     avatarUrl: sanitizeTweetAvatarUrl(u.profile_image_url_https),
     verifiedType: parseSyndicationVerified(u),
     createdAt: typeof outer.created_at === 'string' ? outer.created_at : undefined,
-    text: cleanTweetBodyText(outer.text).slice(0, 600),
+    text: cleanTweetBodyText(outer.text).slice(0, MAX_TWEET_TEXT_CHARS),
     replies: typeof outer.conversation_count === 'number' && outer.conversation_count >= 0 ? outer.conversation_count : undefined,
     retweets: typeof outer.retweet_count === 'number' && outer.retweet_count >= 0 ? outer.retweet_count : undefined,
     likes: typeof outer.favorite_count === 'number' && outer.favorite_count >= 0 ? outer.favorite_count : undefined,

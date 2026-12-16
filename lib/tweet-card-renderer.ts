@@ -14,6 +14,8 @@ export interface TweetCardRenderOptions {
   showStats: boolean
   /** Render X's Grok English translation when the tweet is non-English (default true). */
   translate?: boolean
+  /** Expand long Note Tweets using smart adaptive sizing instead of X timeline truncation (default true). */
+  expandLongText?: boolean
 }
 
 export interface TweetCardVideoRect {
@@ -113,18 +115,24 @@ export function formatRelativeTweetAge(createdAt?: string, nowMs = Date.now()): 
     : `${months[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`
 }
 
+export interface WrappedLinesResult {
+  lines: string[]
+  truncated: boolean
+}
+
 /**
- * Measure-aware word wrapper that preserves explicit newlines and gracefully
- * breaks overly long tokens so text never overflows the card column.
+ * Measure-aware word wrapper that preserves explicit newlines, gracefully
+ * breaks overly long tokens, and reports whether text was truncated.
  */
-export function wrapMeasuredLines(
+export function wrapMeasuredLinesInfo(
   text: string,
   maxWidth: number,
   measure: (s: string) => number,
   maxLines = 8,
-): string[] {
+  appendEllipsis = true,
+): WrappedLinesResult {
   const cleaned = text.replace(/\r\n/g, '\n').trim()
-  if (!cleaned) return []
+  if (!cleaned) return { lines: [], truncated: false }
   const out: string[] = []
   const paragraphs = cleaned.split('\n')
 
@@ -166,15 +174,76 @@ export function wrapMeasuredLines(
   }
 
   while (out.length > 0 && out[out.length - 1] === '') out.pop()
-  if (out.length <= maxLines) return out
+  if (out.length <= maxLines) return { lines: out, truncated: false }
 
   const trimmed = out.slice(0, maxLines)
-  let last = trimmed[maxLines - 1]
-  while (last.length > 1 && measure(`${last}…`) > maxWidth) {
-    last = last.slice(0, -1).trimEnd()
+  while (trimmed.length > 0 && trimmed[trimmed.length - 1] === '') trimmed.pop()
+  if (appendEllipsis && trimmed.length > 0) {
+    let last = trimmed[trimmed.length - 1]
+    while (last.length > 1 && measure(`${last}…`) > maxWidth) {
+      last = last.slice(0, -1).trimEnd()
+    }
+    trimmed[trimmed.length - 1] = `${last}…`
   }
-  trimmed[maxLines - 1] = `${last}…`
-  return trimmed
+  return { lines: trimmed, truncated: true }
+}
+
+/**
+ * Measure-aware word wrapper that preserves explicit newlines and gracefully
+ * breaks overly long tokens so text never overflows the card column.
+ */
+export function wrapMeasuredLines(
+  text: string,
+  maxWidth: number,
+  measure: (s: string) => number,
+  maxLines = 8,
+): string[] {
+  return wrapMeasuredLinesInfo(text, maxWidth, measure, maxLines, true).lines
+}
+
+interface AdaptiveTierSpec {
+  bodyFontSize: number
+  bodyLineH: number
+  quoteFontSize: number
+  quoteLineH: number
+  quotePad: number
+  minVerticalPad: number
+  blankLineFactor: number
+}
+
+const ADAPTIVE_TIERS: AdaptiveTierSpec[] = [
+  { bodyFontSize: 46, bodyLineH: 58, quoteFontSize: 44, quoteLineH: 56, quotePad: 36, minVerticalPad: 96, blankLineFactor: 1.0 },
+  { bodyFontSize: 46, bodyLineH: 58, quoteFontSize: 44, quoteLineH: 56, quotePad: 34, minVerticalPad: 48, blankLineFactor: 0.55 },
+  { bodyFontSize: 39, bodyLineH: 49, quoteFontSize: 37, quoteLineH: 46, quotePad: 30, minVerticalPad: 44, blankLineFactor: 0.5 },
+  { bodyFontSize: 34, bodyLineH: 43, quoteFontSize: 32, quoteLineH: 40, quotePad: 26, minVerticalPad: 40, blankLineFactor: 0.45 },
+]
+
+function measureWrappedBlockHeight(lines: string[], lineH: number, blankLineFactor: number): number {
+  let h = 0
+  for (const line of lines) {
+    h += line === '' ? Math.round(lineH * blankLineFactor) : lineH
+  }
+  return h
+}
+
+function trimLinesToHeight(
+  lines: string[],
+  maxHeight: number,
+  lineH: number,
+  blankLineFactor: number,
+): { lines: string[]; truncated: boolean } {
+  const kept: string[] = []
+  let h = 0
+  for (let i = 0; i < lines.length; i++) {
+    const step = lines[i] === '' ? Math.round(lineH * blankLineFactor) : lineH
+    if (h + step > maxHeight) {
+      while (kept.length > 0 && kept[kept.length - 1] === '') kept.pop()
+      return { lines: kept, truncated: true }
+    }
+    kept.push(lines[i])
+    h += step
+  }
+  return { lines: kept, truncated: false }
 }
 
 function truncateText(text: string, maxWidth: number, measure: (s: string) => number): string {
@@ -411,7 +480,7 @@ export async function renderTweetCardBackdrop(
   srcH: number,
   options: TweetCardRenderOptions,
 ): Promise<TweetCardBackdrop> {
-  const { meta, showStats, translate = true } = options
+  const { meta, showStats, translate = true, expandLongText = true } = options
   const outW = TWEET_CARD_WIDTH
   const outH = TWEET_CARD_HEIGHT
 
@@ -438,71 +507,170 @@ export async function renderTweetCardBackdrop(
   const effectiveMainText = useMainTranslation ? meta.translatedText! : (meta.text || '')
   const translationRowH = useMainTranslation ? 48 : 0
 
-  const bodyFontSize = 46
-  const bodyLineH = 58
-  const bodyFont = `400 ${bodyFontSize}px ${FONT_STACK}`
-
-  ctx.font = bodyFont
-  const mainTextLines = wrapMeasuredLines(effectiveMainText, contentW, (s) => ctx.measureText(s).width, 6)
-  const mainTextH = mainTextLines.length > 0 ? mainTextLines.length * bodyLineH + 10 : 0
-  const headerAndTextH = Math.max(
-    avatarSize,
-    headerH + (translationRowH > 0 ? translationRowH + 8 : 0) + mainTextH,
-  )
-
-  // Quoted tweet text metrics (calibrated 1:1 to real X quote box)
-  const quotePad = 36
   const quoteHeaderH = 54
-  const quoteFontSize = 44
-  const quoteLineH = 56
-  const quoteTextFont = `400 ${quoteFontSize}px ${FONT_STACK}`
   const useQuoteTranslation = Boolean(translate && meta.quote?.translatedText)
   const effectiveQuoteText = meta.quote
     ? (useQuoteTranslation ? meta.quote.translatedText! : (meta.quote.text || ''))
     : ''
   const quoteTransRowH = useQuoteTranslation ? 46 : 0
 
-  let quoteLines: string[] = []
-  let quoteNonVideoH = 0
-  if (meta.quote) {
-    ctx.font = quoteTextFont
-    quoteLines = wrapMeasuredLines(
-      effectiveQuoteText,
-      contentW - quotePad * 2,
-      (s) => ctx.measureText(s).width,
-      4,
-    )
-    quoteNonVideoH =
-      quotePad * 2 +
-      quoteHeaderH +
-      (quoteTransRowH > 0 ? quoteTransRowH + 18 : 0) +
-      (quoteLines.length > 0 ? 18 + quoteLines.length * quoteLineH : 0)
-  }
-
   const hasAnyStat = showStats && (
     (meta.replies ?? 0) > 0 || (meta.retweets ?? 0) > 0 || (meta.likes ?? 0) > 0
   )
   const statsBarH = hasAnyStat ? 78 : 0
 
-  // Reserve generous pure-black top & bottom margins (>= 96px each)
-  const minVerticalPad = 96
-  const videoSlotW = meta.videoInQuote && meta.quote ? contentW - quotePad * 2 : contentW
-  const videoTopGap = 24
-  const quoteGap = !meta.videoInQuote && meta.quote ? 24 : 0
-  const quoteVideoGap = meta.videoInQuote && meta.quote ? 24 : 0
-
-  const chromeH =
-    headerAndTextH +
-    videoTopGap +
-    quoteGap +
-    quoteVideoGap +
-    quoteNonVideoH +
-    statsBarH
-
-  const maxVideoH = Math.max(360, Math.min(1100, outH - minVerticalPad * 2 - chromeH))
   const safeSrcW = Math.max(2, srcW || 1280)
   const safeSrcH = Math.max(2, srcH || 720)
   const aspect = safeSrcW / safeSrcH
+
+  const videoTopGap = effectiveMainText.trim() || useMainTranslation ? 24 : 16
+  const quoteGap = !meta.videoInQuote && meta.quote ? 24 : 0
+  const quoteVideoGap = meta.videoInQuote && meta.quote ? 24 : 0
+
+  // Smart Adaptive layout: try native 1:1 X sizes first; when expandLongText is
+  // on and a long Note Tweet would push the video below a comfortable watchable
+  // floor (~660px or native landscape height), reclaim top/bottom padding and
+  // step font size smoothly (44px -> 37px -> 32px) before ever showing "Show more".
+  let chosenTier = ADAPTIVE_TIERS[0]
+  let mainTextLines: string[] = []
+  let mainShowMore = false
+  let quoteLines: string[] = []
+  let quoteShowMore = false
+  let quoteNonVideoH = 0
+  let headerAndTextH = headerH
+  let chromeH = 0
+
+  const layoutForTier = (tier: AdaptiveTierSpec, mainLimit: number, quoteLimit: number) => {
+    const bFont = `400 ${tier.bodyFontSize}px ${FONT_STACK}`
+    const qFont = `400 ${tier.quoteFontSize}px ${FONT_STACK}`
+    ctx.font = bFont
+    const mainRes = wrapMeasuredLinesInfo(effectiveMainText, contentW, (s) => ctx.measureText(s).width, mainLimit, !expandLongText)
+    let qRes: WrappedLinesResult = { lines: [], truncated: false }
+    if (meta.quote) {
+      ctx.font = qFont
+      qRes = wrapMeasuredLinesInfo(
+        effectiveQuoteText,
+        contentW - tier.quotePad * 2,
+        (s) => ctx.measureText(s).width,
+        quoteLimit,
+        !expandLongText,
+      )
+    }
+    const mShowMore = expandLongText && mainRes.truncated
+    const qShowMore = expandLongText && qRes.truncated
+    const mBlockH = mainRes.lines.length > 0
+      ? 10 + measureWrappedBlockHeight(mainRes.lines, tier.bodyLineH, tier.blankLineFactor) + (mShowMore ? tier.bodyLineH : 0)
+      : 0
+    const hAndT = headerH + (translationRowH > 0 ? translationRowH + 8 : 0) + mBlockH
+    const qNonVidH = meta.quote
+      ? tier.quotePad * 2 +
+        quoteHeaderH +
+        (quoteTransRowH > 0 ? quoteTransRowH + 18 : 0) +
+        (qRes.lines.length > 0
+          ? 18 + measureWrappedBlockHeight(qRes.lines, tier.quoteLineH, tier.blankLineFactor) + (qShowMore ? tier.quoteLineH : 0)
+          : 0)
+      : 0
+    const cH = hAndT + videoTopGap + quoteGap + quoteVideoGap + qNonVidH + statsBarH
+    return { mainRes, qRes, mShowMore, qShowMore, hAndT, qNonVidH, cH }
+  }
+
+  if (!expandLongText) {
+    const res = layoutForTier(ADAPTIVE_TIERS[0], 6, 4)
+    chosenTier = ADAPTIVE_TIERS[0]
+    mainTextLines = res.mainRes.lines
+    quoteLines = res.qRes.lines
+    headerAndTextH = res.hAndT
+    quoteNonVideoH = res.qNonVidH
+    chromeH = res.cH
+  } else {
+    let fitted = false
+    for (const tier of ADAPTIVE_TIERS) {
+      const slotW = meta.videoInQuote && meta.quote ? contentW - tier.quotePad * 2 : contentW
+      const desiredVidH = Math.round(slotW / aspect)
+      const minVideoFloor = Math.min(desiredVidH, 660)
+      const res = layoutForTier(tier, 40, 40)
+      const availVidH = outH - tier.minVerticalPad * 2 - res.cH
+      chosenTier = tier
+      mainTextLines = res.mainRes.lines
+      mainShowMore = res.mShowMore
+      quoteLines = res.qRes.lines
+      quoteShowMore = res.qShowMore
+      headerAndTextH = res.hAndT
+      quoteNonVideoH = res.qNonVidH
+      chromeH = res.cH
+      if (availVidH >= minVideoFloor && !res.mShowMore && !res.qShowMore) {
+        fitted = true
+        break
+      }
+    }
+
+    // Extreme essay tweet (2,000+ chars): cap text cleanly to the exact height
+    // that preserves the watchable video floor and append X's blue "Show more".
+    if (!fitted) {
+      const tier = chosenTier
+      const slotW = meta.videoInQuote && meta.quote ? contentW - tier.quotePad * 2 : contentW
+      const desiredVidH = Math.round(slotW / aspect)
+      const minVideoFloor = Math.min(desiredVidH, 660)
+      const fixedH =
+        headerH +
+        (translationRowH > 0 ? translationRowH + 8 : 0) +
+        videoTopGap +
+        quoteGap +
+        quoteVideoGap +
+        (meta.quote ? tier.quotePad * 2 + quoteHeaderH + (quoteTransRowH > 0 ? quoteTransRowH + 18 : 0) : 0) +
+        statsBarH
+      const totalTextBudget = Math.max(tier.bodyLineH * 3, outH - tier.minVerticalPad * 2 - minVideoFloor - fixedH)
+
+      const mainRawH = measureWrappedBlockHeight(mainTextLines, tier.bodyLineH, tier.blankLineFactor)
+      const quoteRawH = measureWrappedBlockHeight(quoteLines, tier.quoteLineH, tier.blankLineFactor)
+      const sumH = Math.max(1, mainRawH + quoteRawH)
+
+      if (mainRawH + quoteRawH > totalTextBudget) {
+        const mainBudget = quoteRawH > 0
+          ? Math.max(tier.bodyLineH * 2, Math.floor((mainRawH / sumH) * totalTextBudget) - tier.bodyLineH)
+          : Math.max(tier.bodyLineH * 2, totalTextBudget - tier.bodyLineH)
+        const quoteBudget = mainRawH > 0
+          ? Math.max(tier.quoteLineH * 2, totalTextBudget - Math.min(mainRawH, mainBudget) - tier.quoteLineH - 28)
+          : Math.max(tier.quoteLineH * 2, totalTextBudget - tier.quoteLineH - 18)
+
+        if (mainTextLines.length > 0) {
+          const tMain = trimLinesToHeight(mainTextLines, mainBudget, tier.bodyLineH, tier.blankLineFactor)
+          mainTextLines = tMain.lines
+          mainShowMore = mainShowMore || tMain.truncated
+        }
+        if (quoteLines.length > 0) {
+          const tQuote = trimLinesToHeight(quoteLines, quoteBudget, tier.quoteLineH, tier.blankLineFactor)
+          quoteLines = tQuote.lines
+          quoteShowMore = quoteShowMore || tQuote.truncated
+        }
+
+        const mBlockH = mainTextLines.length > 0
+          ? 10 + measureWrappedBlockHeight(mainTextLines, tier.bodyLineH, tier.blankLineFactor) + (mainShowMore ? tier.bodyLineH : 0)
+          : 0
+        headerAndTextH = headerH + (translationRowH > 0 ? translationRowH + 8 : 0) + mBlockH
+        quoteNonVideoH = meta.quote
+          ? tier.quotePad * 2 +
+            quoteHeaderH +
+            (quoteTransRowH > 0 ? quoteTransRowH + 18 : 0) +
+            (quoteLines.length > 0
+              ? 18 + measureWrappedBlockHeight(quoteLines, tier.quoteLineH, tier.blankLineFactor) + (quoteShowMore ? tier.quoteLineH : 0)
+              : 0)
+          : 0
+        chromeH = headerAndTextH + videoTopGap + quoteGap + quoteVideoGap + quoteNonVideoH + statsBarH
+      }
+    }
+  }
+
+  const bodyFont = `400 ${chosenTier.bodyFontSize}px ${FONT_STACK}`
+  const bodyLineH = chosenTier.bodyLineH
+  const quotePad = chosenTier.quotePad
+  const quoteTextFont = `400 ${chosenTier.quoteFontSize}px ${FONT_STACK}`
+  const quoteLineH = chosenTier.quoteLineH
+  const minVerticalPad = chosenTier.minVerticalPad
+  const blankLineFactor = chosenTier.blankLineFactor
+
+  const videoSlotW = meta.videoInQuote && meta.quote ? contentW - quotePad * 2 : contentW
+  const maxVideoH = Math.max(360, Math.min(1160, outH - minVerticalPad * 2 - chromeH))
 
   let drawW = videoSlotW
   let drawH = Math.round(drawW / aspect)
@@ -514,7 +682,7 @@ export async function renderTweetCardBackdrop(
   drawW = Math.max(2, Math.floor(drawW / 2) * 2)
   drawH = Math.max(2, Math.floor(drawH / 2) * 2)
 
-  const totalCardH = chromeH + drawH
+  const totalCardH = Math.max(avatarSize, chromeH + drawH)
   const startY = Math.max(minVerticalPad, Math.floor((outH - totalCardH) / 2))
   const videoRadius = 32
 
@@ -594,11 +762,19 @@ export async function renderTweetCardBackdrop(
     ctx.textAlign = 'left'
     ctx.textBaseline = 'top'
     for (const line of mainTextLines) {
-      drawTweetTextLine(ctx, line, contentX, flowY)
+      if (line === '') {
+        flowY += Math.round(bodyLineH * blankLineFactor)
+      } else {
+        drawTweetTextLine(ctx, line, contentX, flowY)
+        flowY += bodyLineH
+      }
+    }
+    if (mainShowMore) {
+      ctx.fillStyle = COLOR_LINK
+      ctx.fillText('Show more', contentX, flowY)
       flowY += bodyLineH
     }
   }
-  flowY = Math.max(flowY, startY + avatarSize)
 
   // Helper to paint the quoted tweet card
   const paintQuoteBox = (boxY: number, includeVideoInside: boolean): { bottomY: number; videoRect?: TweetCardVideoRect } => {
@@ -668,7 +844,16 @@ export async function renderTweetCardBackdrop(
       ctx.textAlign = 'left'
       ctx.textBaseline = 'top'
       for (const line of quoteLines) {
-        drawTweetTextLine(ctx, line, qInnerX, qY)
+        if (line === '') {
+          qY += Math.round(quoteLineH * blankLineFactor)
+        } else {
+          drawTweetTextLine(ctx, line, qInnerX, qY)
+          qY += quoteLineH
+        }
+      }
+      if (quoteShowMore) {
+        ctx.fillStyle = COLOR_LINK
+        ctx.fillText('Show more', qInnerX, qY)
         qY += quoteLineH
       }
     }
@@ -676,7 +861,7 @@ export async function renderTweetCardBackdrop(
     let vRect: TweetCardVideoRect | undefined
     if (includeVideoInside) {
       qY += quoteVideoGap
-      const vx = qInnerX + Math.floor((qInnerW - drawW) / 2)
+      const vx = qInnerX
       vRect = { x: vx, y: qY, w: drawW, h: drawH, radius: 26 }
       ctx.save()
       traceRoundedRect(ctx, vx - 1, qY - 1, drawW + 2, drawH + 2, 27)
@@ -689,14 +874,14 @@ export async function renderTweetCardBackdrop(
     return { bottomY: boxY + qBoxH, videoRect: vRect }
   }
 
-  // 7. Position video slot + optional quote card
+  // 7. Position video slot + optional quote card (flush-left aligned like real X)
   let videoRect: TweetCardVideoRect
   if (meta.videoInQuote && meta.quote) {
     const res = paintQuoteBox(flowY + videoTopGap, true)
     videoRect = res.videoRect!
     flowY = res.bottomY
   } else {
-    const vx = contentX + Math.floor((contentW - drawW) / 2)
+    const vx = contentX
     const vy = flowY + videoTopGap
     videoRect = { x: vx, y: vy, w: drawW, h: drawH, radius: videoRadius }
     // Subtle rounded border drawn 1px outside the video clip rect

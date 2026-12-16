@@ -457,14 +457,25 @@ function getOrStartFxEnrich(tweetId: string): Promise<any | null> {
   const p = (async () => {
     const tw = await fetchFxTwitterTweet(tweetId, 6000)
     if (!tw) return null
-    // FxTwitter's `/en` endpoint translates the outer tweet, but when an English
-    // outer tweet quotes a foreign-language tweet (e.g. Turkish/Spanish), the
-    // quoted tweet needs its own `/en` lookup for Grok translation.
+    // FxTwitter's `/en` endpoint translates the outer tweet, but when an outer
+    // tweet quotes a foreign-language tweet OR a truncated long Note Tweet,
+    // fetch the quoted tweet directly so we get its full text & Grok translation.
     const q = tw.quote
-    if (q && q.id && isTranslatableLang(q.lang) && !q.translation?.text) {
+    const quoteNeedsTranslation = Boolean(q && isTranslatableLang(q.lang) && !q.translation?.text)
+    const quoteLooksTruncated = Boolean(
+      q && (q.is_note_tweet || /(?:\.{3,}|…)\s*$/.test(String(q.text || '').trim())),
+    )
+    if (q && q.id && (quoteNeedsTranslation || quoteLooksTruncated)) {
       const qTw = await fetchFxTwitterTweet(String(q.id), 4500)
-      if (qTw?.translation?.text) {
-        tw.quote = { ...q, translation: qTw.translation }
+      if (qTw) {
+        const nextText = typeof qTw.text === 'string' && qTw.text.length > String(q.text || '').length
+          ? qTw.text
+          : q.text
+        tw.quote = {
+          ...q,
+          text: nextText,
+          translation: qTw.translation?.text ? qTw.translation : q.translation,
+        }
       }
     }
     return tw
@@ -554,9 +565,9 @@ function parseFxTwitterTweet(tw: any, tweetId: string, url: string): VideoInfo[]
     if (author?.verification?.verified) return 'blue'
     return undefined
   }
-  const outerText = cleanTweetBodyText(tw.text).slice(0, 600)
+  const outerText = cleanTweetBodyText(tw.text).slice(0, 2000)
   const outerTr = extractFxTranslation(tw, outerText)
-  const quoteText = tw.quote ? cleanTweetBodyText(tw.quote.text).slice(0, 600) : ''
+  const quoteText = tw.quote ? cleanTweetBodyText(tw.quote.text).slice(0, 2000) : ''
   const quoteTr = tw.quote ? extractFxTranslation(tw.quote, quoteText) : {}
   const videoInQuote = targetTweet !== tw
   const fxCard: TweetCardMeta | undefined = tw.author

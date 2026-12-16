@@ -80,7 +80,7 @@ interface DownloadJob {
 // Persist public user preferences in localStorage.
 // autoDetect defaults to false so first-time visitors are never hit with an
 // unsolicited clipboard permission prompt (BUG-15).
-const defaultSettings = { autoDetect: false, autoBest: true, verticalPad: false, autoTweetCard: false, tweetCardStats: true, translateTweetCard: true }
+const defaultSettings = { autoDetect: false, autoBest: true, verticalPad: false, autoTweetCard: false, tweetCardStats: true, translateTweetCard: true, expandTweetText: true }
 
 // Above this size we never buffer the file into a JS Blob (for navigator.share
 // / WebCodecs). Holding a few hundred MB in a tab OOM-crashes the renderer —
@@ -102,6 +102,7 @@ function loadSettings() {
       autoTweetCard: typeof saved.autoTweetCard === 'boolean' ? saved.autoTweetCard : defaultSettings.autoTweetCard,
       tweetCardStats: typeof saved.tweetCardStats === 'boolean' ? saved.tweetCardStats : defaultSettings.tweetCardStats,
       translateTweetCard: typeof saved.translateTweetCard === 'boolean' ? saved.translateTweetCard : defaultSettings.translateTweetCard,
+      expandTweetText: typeof saved.expandTweetText === 'boolean' ? saved.expandTweetText : defaultSettings.expandTweetText,
     }
   } catch { return defaultSettings }
 }
@@ -1411,7 +1412,7 @@ export default function GrabberApp() {
                 state.fileName,
                 settings.verticalPad,
                 wantAutoTweetCard && video.tweetCard
-                  ? { meta: video.tweetCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard }
+                  ? { meta: video.tweetCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard, expandLongText: settings.expandTweetText }
                   : undefined,
               )
             } else if (!tooBigForMemory && canMobileShareFiles()) {
@@ -1534,7 +1535,7 @@ export default function GrabberApp() {
           settings.verticalPad,
           ac.signal,
           resolvedCard
-            ? { meta: resolvedCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard }
+            ? { meta: resolvedCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard, expandLongText: settings.expandTweetText }
             : undefined,
         )
         if (ac.signal.aborted) return
@@ -1717,6 +1718,7 @@ export default function GrabberApp() {
           meta,
           showStats: settings.tweetCardStats,
           translate: settings.translateTweetCard,
+          expandLongText: settings.expandTweetText,
         })
       } else {
         setError('That video is no longer in memory. Download it again.')
@@ -1744,6 +1746,7 @@ export default function GrabberApp() {
         meta,
         showStats: settings.tweetCardStats,
         translate: settings.translateTweetCard,
+        expandLongText: settings.expandTweetText,
       }
       await processOnDevice(dl.id, sourceFile, name, false, ac.signal, cardOpts)
       if (ac.signal.aborted) return
@@ -2206,6 +2209,11 @@ export default function GrabberApp() {
                     key: 'translateTweetCard' as const,
                     title: 'Auto-Translate',
                     hint: 'English via X Grok',
+                  },
+                  {
+                    key: 'expandTweetText' as const,
+                    title: 'Full Long Tweets',
+                    hint: 'Expand long posts on card',
                   },
                 ],
               },
