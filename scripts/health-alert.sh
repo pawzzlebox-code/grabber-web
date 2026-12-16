@@ -69,7 +69,9 @@ temp_mb = temp_b / (1024 * 1024)
 if temp_mb > max_temp_mb:
     print(f"FAIL: temp dir high ({temp_mb:.0f} MB > {max_temp_mb:.0f} MB)")
     sys.exit(0)
-print(f"OK video={d.get(\"activeVideoJobs\",0)} photo={d.get(\"activePhotoJobs\",0)} temp={temp_mb:.0f}MB")
+v = d.get("activeVideoJobs", 0)
+p = d.get("activePhotoJobs", 0)
+print(f"OK video={v} photo={p} temp={temp_mb:.0f}MB")
 ' "$MIN_FREE_PCT" "$MAX_TEMP_MB" 2>/dev/null || echo "FAIL: bad JSON from health endpoint")
 
 case "$check_out" in

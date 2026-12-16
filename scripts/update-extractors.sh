@@ -44,13 +44,25 @@ wait_until_idle() {
 if [ "$DEPLOY_MODE" = "docker" ]; then
   echo "$(stamp) docker mode: rebuilding web image with latest extractors"
   cd "$APP_DIR" || exit 1
-  docker compose -f "$COMPOSE_FILE" pull bgutil-pot >/dev/null 2>&1 || true
-  docker compose -f "$COMPOSE_FILE" build --no-cache web >/dev/null
-  if wait_until_idle; then
-    docker compose -f "$COMPOSE_FILE" up -d web bgutil-pot >/dev/null
-    echo "$(stamp) recreated web + bgutil-pot containers"
+  ENV_FILE="$APP_DIR/.env.public"
+  if [ -f "$ENV_FILE" ]; then
+    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull bgutil-pot >/dev/null 2>&1 || true
+    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" build --no-cache web >/dev/null
+    if wait_until_idle; then
+      docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d web bgutil-pot >/dev/null
+      echo "$(stamp) recreated web + bgutil-pot containers"
+    else
+      echo "$(stamp) still busy after 2h; new image built and ready for next restart"
+    fi
   else
-    echo "$(stamp) still busy after 2h; new image built and ready for next restart"
+    docker compose -f "$COMPOSE_FILE" pull bgutil-pot >/dev/null 2>&1 || true
+    docker compose -f "$COMPOSE_FILE" build --no-cache web >/dev/null
+    if wait_until_idle; then
+      docker compose -f "$COMPOSE_FILE" up -d web bgutil-pot >/dev/null
+      echo "$(stamp) recreated web + bgutil-pot containers"
+    else
+      echo "$(stamp) still busy after 2h; new image built and ready for next restart"
+    fi
   fi
   exit 0
 fi
