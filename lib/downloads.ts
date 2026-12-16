@@ -396,14 +396,139 @@ function parseVariantHeight(variantUrl: string): number {
 }
 
 /**
+ * Parse video/GIF media items from api.fxtwitter.com JSON (handles EU-withheld,
+ * geo-blocked, and age-gated tweets that X's EU edge tombstones).
+ */
+async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo[] | 'no_video' | null> {
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 3500)
+  try {
+    const res = await fetch(`https://api.fxtwitter.com/i/status/${tweetId}`, {
+      headers: { 'User-Agent': 'Grabber/1.0' },
+      signal: ac.signal,
+    })
+    if (!res.ok) return null
+    const payload = await res.json() as any
+    const tw = payload?.tweet
+    if (!tw) return null
+
+    const collectVideos = (t: any): any[] => {
+      const m = t?.media
+      if (!m) return []
+      if (Array.isArray(m.videos) && m.videos.length > 0) return m.videos
+      if (Array.isArray(m.all)) {
+        return m.all.filter((item: any) => item && (item.type === 'video' || item.type === 'gif'))
+      }
+      return []
+    }
+
+    let targetTweet = tw
+    let videoMedia = collectVideos(tw)
+    if (videoMedia.length === 0 && tw.quote) {
+      const qv = collectVideos(tw.quote)
+      if (qv.length > 0) {
+        targetTweet = tw.quote
+        videoMedia = qv
+      }
+    }
+
+    if (videoMedia.length === 0) {
+      const hasPhotos = Array.isArray(tw.media?.photos) && tw.media.photos.length > 0
+      return hasPhotos ? 'no_video' : null
+    }
+
+    const screenName = targetTweet.author?.screen_name
+      ? `@${String(targetTweet.author.screen_name).replace(/^@/, '')}`
+      : undefined
+    const uploader = screenName || targetTweet.author?.name || undefined
+    const rawText = typeof targetTweet.text === 'string'
+      ? targetTweet.text.replace(/\s*https:\/\/t\.co\/\w+\s*$/g, '').trim()
+      : ''
+    let uploadDate: string | undefined
+    if (typeof targetTweet.created_timestamp === 'number' && targetTweet.created_timestamp > 0) {
+      uploadDate = new Date(targetTweet.created_timestamp * 1000).toISOString().slice(0, 10).replace(/-/g, '')
+    }
+
+    const videos: VideoInfo[] = []
+    for (let i = 0; i < videoMedia.length; i++) {
+      const m = videoMedia[i]
+      const rawVariants: any[] = Array.isArray(m.variants)
+        ? m.variants
+        : (Array.isArray(m.formats) ? m.formats : [])
+
+      const mp4s = rawVariants
+        .filter((v) => v && typeof v.url === 'string' && (v.content_type === 'video/mp4' || v.container === 'mp4'))
+        .map((v) => ({
+          url: v.url as string,
+          bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
+          height: parseVariantHeight(v.url) || (typeof m.height === 'number' ? m.height : 0),
+        }))
+        .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+
+      if (mp4s.length === 0 && typeof m.url === 'string') {
+        mp4s.push({
+          url: m.url,
+          bitrate: 0,
+          height: parseVariantHeight(m.url) || (typeof m.height === 'number' ? m.height : 0),
+        })
+      }
+      if (mp4s.length === 0) return null
+
+      const seen = new Set<string>()
+      const formats: VideoInfo['formats'] = []
+      for (const v of mp4s) {
+        if (v.height >= 360) {
+          const label = displayHeight(v.height)
+          if (!seen.has(label)) {
+            seen.add(label)
+            formats.push({
+              formatId: `b[height<=${v.height}]`,
+              label,
+              ext: 'mp4',
+              directUrl: v.url,
+            })
+          }
+        }
+      }
+      if (formats.length > 0) {
+        formats[0] = { ...formats[0], formatId: 'b', best: true, directUrl: mp4s[0].url }
+      } else {
+        formats.push({
+          formatId: 'b',
+          label: 'Best Quality',
+          ext: 'mp4',
+          best: true,
+          directUrl: mp4s[0].url,
+        })
+      }
+
+      const durSec = typeof m.duration === 'number' && m.duration > 0 ? Math.round(m.duration) : 0
+      const cleanTitle = rawText || (screenName ? `${screenName} video` : `X video ${i + 1}`)
+      videos.push({
+        id: videoMedia.length > 1 ? `${tweetId}_${i + 1}` : tweetId,
+        title: cleanTitle.slice(0, 180),
+        thumbnail: typeof m.thumbnail_url === 'string' ? m.thumbnail_url : '',
+        duration: durSec,
+        formats,
+        url,
+        playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
+        uploader,
+        uploadDate,
+      })
+    }
+
+    return videos.length > 0 ? videos : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
  * Fast-path (~250ms) metadata lookup for X/Twitter video tweets using Twitter's
- * public syndication JSON endpoint, bypassing yt-dlp's GraphQL + HLS manifest
- * round-trips. Returns:
- *   - `VideoInfo[]` when 1+ MP4 videos/GIFs are found (with direct CDN URLs)
- *   - `'no_video'` when the tweet clearly has only photos/text (lets caller switch
- *     to gallery-dl immediately without wasting ~1s in yt-dlp)
- *   - `null` for any edge case (age-gated, quote-tweet video, timeout, error) so
- *     the caller falls back transparently to yt-dlp.
+ * public syndication JSON endpoint, with automatic api.fxtwitter.com fallback
+ * for EU-withheld / geo-blocked / age-gated tweets.
  */
 async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video' | null> {
   const tweetId = extractTweetId(url)
@@ -417,21 +542,22 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
       headers: { 'User-Agent': 'Mozilla/5.0' },
       signal: ac.signal,
     })
-    if (!res.ok) return null
+    if (!res.ok) return await tryFxTwitterInfo(tweetId, url)
     const data = await res.json() as any
-    if (!data || data.__typename === 'TweetTombstone') return null
+    if (!data || data.__typename === 'TweetTombstone') {
+      // Often EU-withheld or age-gated on Contabo EU — fxtwitter resolves these cleanly!
+      return await tryFxTwitterInfo(tweetId, url)
+    }
 
     const mediaList: any[] = Array.isArray(data.mediaDetails) ? data.mediaDetails : []
     const videoMedia = mediaList.filter((m) => m && (m.type === 'video' || m.type === 'animated_gif'))
 
     if (videoMedia.length === 0) {
-      // If there's a quoted tweet, it might contain a video — let yt-dlp check it.
-      if (data.quoted_tweet) return null
-      // Photo-only tweet: immediately signal so client switches to photo downloader fast.
+      if (data.quoted_tweet) return await tryFxTwitterInfo(tweetId, url)
       if (mediaList.some((m) => m?.type === 'photo') || (Array.isArray(data.photos) && data.photos.length > 0)) {
         return 'no_video'
       }
-      return null
+      return await tryFxTwitterInfo(tweetId, url)
     }
 
     const screenName = data.user?.screen_name ? `@${String(data.user.screen_name).replace(/^@/, '')}` : undefined
@@ -460,7 +586,7 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
         }))
         .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
 
-      if (mp4s.length === 0) return null
+      if (mp4s.length === 0) return await tryFxTwitterInfo(tweetId, url)
 
       const seen = new Set<string>()
       const formats: VideoInfo['formats'] = []
@@ -505,9 +631,9 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
       })
     }
 
-    return videos.length > 0 ? videos : null
+    return videos.length > 0 ? videos : await tryFxTwitterInfo(tweetId, url)
   } catch {
-    return null
+    return await tryFxTwitterInfo(tweetId, url)
   } finally {
     clearTimeout(timer)
   }
@@ -731,9 +857,27 @@ export async function fetchVideoInfo(
   })
 }
 
-const MAX_RETRIES = 2
-const RETRY_DELAY_MS = 3000
-const NON_RETRYABLE = ['login required', 'private video', 'not available', 'requires authentication', 'cookies']
+const MAX_RETRIES = 1
+const RETRY_DELAY_MS = 1200
+const NON_RETRYABLE = [
+  'login required',
+  'private video',
+  'not available',
+  'requires authentication',
+  'cookies',
+  'no video could be found',
+  'there is no video',
+  'unsupported url',
+  'does not exist',
+  'unavailable',
+  'withheld',
+  'protected',
+  'suspended',
+  'age-restricted',
+  '404',
+  'exceeds',
+  'live streams are not supported',
+]
 
 function isRetryable(stderr: string): boolean {
   const lower = stderr.toLowerCase()
