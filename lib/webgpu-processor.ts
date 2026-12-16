@@ -12,7 +12,6 @@
 import {
   Input,
   BlobSource,
-  ALL_FORMATS,
   Output,
   Mp4OutputFormat,
   BufferTarget,
@@ -23,7 +22,7 @@ import {
   QUALITY_HIGH,
 } from 'mediabunny'
 import type { ProcessOptions } from './webcodecs-processor'
-import { computeLetterboxRect, drawSubtitleOnCanvas, ensurePoppinsLoaded } from './webcodecs-processor'
+import { VIDEO_INPUT_FORMATS, computeLetterboxRect, drawSubtitleOnCanvas, ensurePoppinsLoaded } from './webcodecs-processor'
 import { parseSrt, splitLongCues, type Subtitle } from './srt-parser'
 
 // WebGPU types come from `lib.dom.d.ts` only when @webgpu/types is installed.
@@ -175,7 +174,7 @@ export async function processVideoGpu(videoBlob: Blob, options: ProcessOptions):
 
   options.onProgress(0, 'Reading video...')
 
-  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(videoBlob) })
+  const input = new Input({ formats: VIDEO_INPUT_FORMATS, source: new BlobSource(videoBlob) })
 
   const vTrack = await input.getPrimaryVideoTrack()
   if (!vTrack) {

@@ -356,6 +356,15 @@ export function warmInfoPool() {
   infoPool.warm()
 }
 
+export function warmDownloadPool() {
+  downloadPool.warm()
+}
+
+export function warmPools() {
+  infoPool.warm()
+  downloadPool.warm()
+}
+
 export function poolStats() {
   return {
     info: infoPool.stats(),

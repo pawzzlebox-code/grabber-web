@@ -5,13 +5,19 @@ import {
   ClipboardPaste, Download, Loader, AlertCircle,
   X, Settings, RefreshCw, Bug, Share, Clock, Smartphone, Sliders, Sparkles, Activity
 } from 'lucide-react'
-import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
+import { isWebCodecsSupported } from '@/lib/webcodecs-support'
+import { isIosPhotosCompatibleMp4 } from '@/lib/ios-mp4-check'
 import { runWorker } from '@/lib/webcodecs-client'
 import UploadPanel from './UploadPanel'
 import PhotoCard, { type PhotoCardJob, type PhotoFile, type PhotoItem } from './PhotoCard'
 import TurnstileGate from './TurnstileGate'
 import BugReportModal from './BugReportModal'
-import { ensureTurnstileSession, resetTurnstileSession } from '@/lib/turnstile-client'
+import {
+  ensureTurnstileSession,
+  observeTurnstileResponse,
+  releaseTurnstileAttempt,
+  resetTurnstileSession,
+} from '@/lib/turnstile-client'
 import { noiseTile } from '@/lib/scan-noise'
 
 interface VideoInfo {
@@ -21,7 +27,15 @@ interface VideoInfo {
   duration: number
   // directUrl: X only — the complete MP4 on the CDN, fetchable straight from
   // the browser (see startDirectDownload).
-  formats: { formatId: string; label: string; ext: string; filesize?: number | null; best?: boolean; directUrl?: string }[]
+  formats: {
+    formatId: string
+    label: string
+    ext: string
+    filesize?: number | null
+    best?: boolean
+    directUrl?: string
+    streamToken?: string
+  }[]
   url: string
   playlistIndex?: number
   uploader?: string
@@ -212,56 +226,153 @@ class DirectTooBigError extends Error {}
 // Referer downloadanyvideo.click → 403, none → 206.
 const NO_REFERRER: ReferrerPolicy = 'no-referrer'
 
+const DIRECT_TTFB_TIMEOUT_MS = 2000
+const DIRECT_SPEED_WINDOW_MS = 2500
+const DIRECT_MIN_SPEED_BPS = 280 * 1024 // 280 KB/s sustained floor
+const DIRECT_READ_STALL_MS = 6000
+const STREAM_READ_STALL_MS = 15000
+
+async function fetchMediaAttempt(
+  targetUrl: string,
+  outerSignal: AbortSignal,
+  onProgress: (received: number, total: number, bytesPerSec: number) => void,
+  enableWatchdog: boolean,
+  isSameOriginStream: boolean,
+): Promise<Blob> {
+  if (outerSignal.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
+  const attemptAc = new AbortController()
+  let watchdogReason: string | null = null
+  const onOuterAbort = () => attemptAc.abort()
+  outerSignal.addEventListener('abort', onOuterAbort, { once: true })
+
+  let ttfbTimer: ReturnType<typeof setTimeout> | null = null
+  let watchTimer: ReturnType<typeof setInterval> | null = null
+
+  if (enableWatchdog) {
+    ttfbTimer = setTimeout(() => {
+      watchdogReason = 'ttfb-timeout'
+      attemptAc.abort()
+    }, DIRECT_TTFB_TIMEOUT_MS)
+  }
+
+  try {
+    const r = await fetch(targetUrl, {
+      signal: attemptAc.signal,
+      // Keep default 'same-origin' so cross-origin CDN sends no credentials
+      // while same-origin /api/stream fallback includes session cookies cleanly.
+      credentials: 'same-origin',
+      ...(isSameOriginStream ? { cache: 'no-store' as RequestCache } : { referrerPolicy: NO_REFERRER }),
+    })
+    if (ttfbTimer) {
+      clearTimeout(ttfbTimer)
+      ttfbTimer = null
+    }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`)
+
+    const total = parseInt(r.headers.get('content-length') || '0', 10)
+    if (total > MAX_INMEMORY_BYTES) {
+      try { await r.body?.cancel() } catch {}
+      throw new DirectTooBigError(`${total} bytes`)
+    }
+    if (!r.body) {
+      return await r.blob()
+    }
+
+    const chunks: BlobPart[] = []
+    const reader = r.body.getReader()
+    const t0 = performance.now()
+    let lastChunkAt = t0
+    let received = 0
+    let lastUi = 0
+    const samples: Array<{ t: number; bytes: number }> = [{ t: t0, bytes: 0 }]
+    const stallLimitMs = enableWatchdog ? DIRECT_READ_STALL_MS : STREAM_READ_STALL_MS
+
+    watchTimer = setInterval(() => {
+      const now = performance.now()
+      if (now - lastChunkAt >= stallLimitMs) {
+        watchdogReason = 'read-stall'
+        attemptAc.abort()
+        return
+      }
+      if (!enableWatchdog) return
+
+      const cutoff = now - DIRECT_SPEED_WINDOW_MS
+      while (samples.length > 1 && samples[1].t <= cutoff) {
+        samples.shift()
+      }
+      if (now - t0 >= DIRECT_SPEED_WINDOW_MS) {
+        const anchor = samples[0]
+        const winSec = (now - anchor.t) / 1000
+        const winBps = winSec > 0 ? (received - anchor.bytes) / winSec : 0
+        const remaining = total > 0 ? total - received : Infinity
+        if (remaining > 256 * 1024 && winBps < DIRECT_MIN_SPEED_BPS) {
+          watchdogReason = `low-speed (${Math.round(winBps / 1024)} KB/s)`
+          attemptAc.abort()
+        }
+      }
+    }, 250)
+
+    const report = (force = false) => {
+      const now = performance.now()
+      if (!force && now - lastUi < 200) return
+      lastUi = now
+      const elapsedSec = Math.max(0.05, (now - t0) / 1000)
+      const denom = total > 0 ? total : Math.max(received, 1)
+      onProgress(received, denom, received / elapsedSec)
+    }
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const now = performance.now()
+      lastChunkAt = now
+      chunks.push(value)
+      received += value.length
+      if (enableWatchdog) {
+        samples.push({ t: now, bytes: received })
+      }
+      if (received > MAX_INMEMORY_BYTES) {
+        try { await reader.cancel() } catch {}
+        throw new DirectTooBigError(`${received} bytes`)
+      }
+      report()
+    }
+
+    report(true)
+    return new Blob(chunks, { type: 'video/mp4' })
+  } catch (err) {
+    if (watchdogReason && !outerSignal.aborted) {
+      throw new Error(`Direct CDN watchdog triggered: ${watchdogReason}`)
+    }
+    throw err
+  } finally {
+    if (ttfbTimer) clearTimeout(ttfbTimer)
+    if (watchTimer) clearInterval(watchTimer)
+    outerSignal.removeEventListener('abort', onOuterAbort)
+  }
+}
+
 async function fetchInPieces(
   url: string,
   signal: AbortSignal,
   onProgress: (received: number, total: number, bytesPerSec: number) => void,
+  streamToken?: string,
 ): Promise<Blob> {
-  // Single zero-preflight GET directly from the CDN (no HEAD round-trip, no
-  // Range CORS OPTIONS preflight, and no multi-connection ISP/CDN throttling).
-  // Verified live: single GET from Pakistan to video.twimg.com hits ~4.6 MB/s
-  // with zero preflight delay.
-  const r = await fetch(url, { signal, referrerPolicy: NO_REFERRER })
-  if (!r.ok) throw new Error(`CDN HTTP ${r.status}`)
-
-  const total = parseInt(r.headers.get('content-length') || '0', 10)
-  if (total > MAX_INMEMORY_BYTES) {
-    try { await r.body?.cancel() } catch {}
-    throw new DirectTooBigError(`${total} bytes`)
-  }
-  if (!r.body) {
-    return await r.blob()
-  }
-
-  const chunks: BlobPart[] = []
-  const reader = r.body.getReader()
-  const t0 = performance.now()
-  let received = 0
-  let lastUi = 0
-
-  const report = (force = false) => {
-    const now = performance.now()
-    if (!force && now - lastUi < 200) return
-    lastUi = now
-    const elapsedSec = Math.max(0.05, (now - t0) / 1000)
-    const denom = total > 0 ? total : Math.max(received, 1)
-    onProgress(received, denom, received / elapsedSec)
-  }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    chunks.push(value)
-    received += value.length
-    if (received > MAX_INMEMORY_BYTES) {
-      try { await reader.cancel() } catch {}
-      throw new DirectTooBigError(`${received} bytes`)
+  try {
+    return await fetchMediaAttempt(url, signal, onProgress, Boolean(streamToken), false)
+  } catch (err) {
+    if (signal.aborted || err instanceof DirectTooBigError || !streamToken) {
+      throw err
     }
-    report()
+    // Direct CDN was throttled (ISP IPv4 SNI shaper / dropped IPv6 SYN) or stalled:
+    // switch seamlessly to zero-disk HMAC-authenticated /api/stream proxy.
+    onProgress(0, 1, 0)
+    const proxyUrl = `/api/stream?url=${encodeURIComponent(url)}&token=${encodeURIComponent(streamToken)}&inline=1`
+    return await fetchMediaAttempt(proxyUrl, signal, onProgress, false, true)
   }
-
-  report(true)
-  return new Blob(chunks, { type: 'video/mp4' })
 }
 
 function formatDuration(s: number): string {
@@ -287,7 +398,13 @@ function formatSize(bytes?: number): string {
 // desktop with a vibration motor; iOS Safari doesn't support the Vibration
 // API, so it's a harmless no-op there.
 function haptic(pattern: number | number[]) {
-  try { navigator.vibrate?.(pattern) } catch {}
+  try {
+    if (typeof navigator === 'undefined') return
+    if (!(navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } }).userActivation?.hasBeenActive) {
+      return
+    }
+    navigator.vibrate?.(pattern)
+  } catch {}
 }
 
 // iOS/iPadOS detection — "Save to Photos" is iOS vocabulary; other platforms
@@ -296,6 +413,21 @@ function isIOS(): boolean {
   if (typeof navigator === 'undefined') return false
   return /iPad|iPhone|iPod/.test(navigator.userAgent)
     || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+}
+
+function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  return isIOS() || /Android/i.test(navigator.userAgent)
+}
+
+function canMobileShareFiles(): boolean {
+  if (!isMobileDevice()) return false
+  try {
+    const testFile = new File([''], 'test.mp4', { type: 'video/mp4' })
+    return !!navigator.canShare && navigator.canShare({ files: [testFile] })
+  } catch {
+    return false
+  }
 }
 
 // yt-dlp upload_date (YYYYMMDD) → "Mar 12, 2026". Empty string on bad input.
@@ -586,17 +718,9 @@ export default function GrabberApp() {
   }
 
   useEffect(() => {
-    // Check if browser supports sharing files (not just text/URLs)
-    // navigator.share exists on desktop Chrome too, but canShare({files}) is mobile-only
-    try {
-      const testFile = new File([''], 'test.mp4', { type: 'video/mp4' })
-      const supported = typeof navigator !== 'undefined'
-        && !!navigator.canShare
-        && navigator.canShare({ files: [testFile] })
-      setCanShare(supported)
-    } catch {
-      setCanShare(false)
-    }
+    // Gate Web Share primary mode on mobile devices (iOS / Android) so Desktop
+    // makes "Save file" primary and streams /api/file/:id straight to disk.
+    setCanShare(canMobileShareFiles())
   }, [])
 
   // Load settings & local recent links on mount
@@ -884,6 +1008,10 @@ export default function GrabberApp() {
       if (aborted()) return
       const src = cache[f.index]
       if (!src || !willConvert(f)) continue
+      if (await isIosPhotosCompatibleMp4(src)) {
+        setItem(f.index, { state: 'ready', pct: 100 })
+        continue
+      }
       if (!canConvert) {
         log(`${f.name} is ${f.codec || 'video'}, which Photos may refuse — this browser can't re-encode it`)
         continue
@@ -949,21 +1077,34 @@ export default function GrabberApp() {
     setError('')
     try {
       let turnstileToken = await ensureTurnstileSession()
-      let res = await fetch('/api/photos', {
-        method: 'POST',
-        headers: requestHeaders(true, turnstileToken),
-        credentials: 'same-origin',
-        body: JSON.stringify({ url: u }),
-      })
-      if (res.status === 403) {
-        resetTurnstileSession()
-        turnstileToken = await ensureTurnstileSession()
+      let res: Response
+      try {
         res = await fetch('/api/photos', {
           method: 'POST',
           headers: requestHeaders(true, turnstileToken),
           credentials: 'same-origin',
           body: JSON.stringify({ url: u }),
         })
+      } catch (e) {
+        releaseTurnstileAttempt()
+        throw e
+      }
+      observeTurnstileResponse(res)
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        try {
+          res = await fetch('/api/photos', {
+            method: 'POST',
+            headers: requestHeaders(true, turnstileToken),
+            credentials: 'same-origin',
+            body: JSON.stringify({ url: u }),
+          })
+        } catch (e) {
+          releaseTurnstileAttempt()
+          throw e
+        }
+        observeTurnstileResponse(res)
       }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start photo download')
@@ -1025,22 +1166,39 @@ export default function GrabberApp() {
       let turnstileToken = await ensureTurnstileSession()
       const refQ = referer.trim() ? `&referer=${encodeURIComponent(referer.trim())}` : ''
       const path = `/api/info?url=${encodeURIComponent(trimmedUrl)}${refQ}`
-      let res = await fetch(path, {
-        headers: requestHeaders(false, turnstileToken),
-        credentials: 'same-origin',
-        signal: ac.signal,
-      })
-      if (res.status === 403) {
-        resetTurnstileSession()
-        turnstileToken = await ensureTurnstileSession()
+      let res: Response
+      try {
         res = await fetch(path, {
           headers: requestHeaders(false, turnstileToken),
           credentials: 'same-origin',
           signal: ac.signal,
         })
+      } catch (e) {
+        releaseTurnstileAttempt()
+        throw e
+      }
+      observeTurnstileResponse(res)
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        try {
+          res = await fetch(path, {
+            headers: requestHeaders(false, turnstileToken),
+            credentials: 'same-origin',
+            signal: ac.signal,
+          })
+        } catch (e) {
+          releaseTurnstileAttempt()
+          throw e
+        }
+        observeTurnstileResponse(res)
       }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to fetch')
+      if (data.photoFallback) {
+        startPhotoJob(trimmedUrl)
+        return
+      }
       const vids: VideoInfo[] = data.videos || (data.id ? [data] : [])
       if (vids.length === 0) {
         throw new Error('No downloadable videos found at this link.')
@@ -1083,9 +1241,9 @@ export default function GrabberApp() {
     const probed = webCodecsProbe.current ? await webCodecsProbe.current : false
     const useInstant = probed
 
-    // Direct-from-CDN fast path for X (zero server bandwidth/disk).
-    if (tryDirect && pick?.directUrl && (probed || !isIOS())) {
-      startDirectDownload(video, formatId, pick.directUrl, formatLabel, probed)
+    // Direct-from-CDN fast path for X (zero server disk, automatic /api/stream fallback).
+    if (tryDirect && pick?.directUrl) {
+      startDirectDownload(video, formatId, pick.directUrl, formatLabel, probed, pick.streamToken)
       return
     }
 
@@ -1104,21 +1262,34 @@ export default function GrabberApp() {
         referer: referer.trim() || undefined,
       })
       let turnstileToken = await ensureTurnstileSession()
-      let res = await fetch('/api/download', {
-        method: 'POST',
-        headers: requestHeaders(true, turnstileToken),
-        credentials: 'same-origin',
-        body: dlBody,
-      })
-      if (res.status === 403) {
-        resetTurnstileSession()
-        turnstileToken = await ensureTurnstileSession()
+      let res: Response
+      try {
         res = await fetch('/api/download', {
           method: 'POST',
           headers: requestHeaders(true, turnstileToken),
           credentials: 'same-origin',
           body: dlBody,
         })
+      } catch (e) {
+        releaseTurnstileAttempt()
+        throw e
+      }
+      observeTurnstileResponse(res)
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        try {
+          res = await fetch('/api/download', {
+            method: 'POST',
+            headers: requestHeaders(true, turnstileToken),
+            credentials: 'same-origin',
+            body: dlBody,
+          })
+        } catch (e) {
+          releaseTurnstileAttempt()
+          throw e
+        }
+        observeTurnstileResponse(res)
       }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start download')
@@ -1184,7 +1355,7 @@ export default function GrabberApp() {
 
             if (runOnDevice && !tooBigForMemory) {
               prefetchAndProcess(data.id, state.fileName, settings.verticalPad)
-            } else if (!tooBigForMemory && typeof navigator !== 'undefined' && 'share' in navigator) {
+            } else if (!tooBigForMemory && canMobileShareFiles()) {
               prefetchFile(data.id, state.fileName)
             } else {
               triggerFileDownload(data.id, state.fileName)
@@ -1214,8 +1385,15 @@ export default function GrabberApp() {
     }
   }
 
-  // X straight from its CDN to the phone: zero server traffic.
-  const startDirectDownload = async (video: VideoInfo, formatId: string, directUrl: string, formatLabel: string, canProcess: boolean) => {
+  // X straight from its CDN to the phone (with automatic /api/stream fallback when throttled).
+  const startDirectDownload = async (
+    video: VideoInfo,
+    formatId: string,
+    directUrl: string,
+    formatLabel: string,
+    canProcess: boolean,
+    streamToken?: string,
+  ) => {
     const id = `direct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
     const ac = new AbortController()
     cancelHandles.current[id] = { stop: () => {}, abort: ac }
@@ -1242,7 +1420,7 @@ export default function GrabberApp() {
           eta: formatEta((total - received) / bps),
           totalSize: `${(total / 1048576).toFixed(2)}MiB`,
         }))
-      })
+      }, streamToken)
     } catch {
       if (ac.signal.aborted) return
       delete cancelHandles.current[id]
@@ -1258,7 +1436,14 @@ export default function GrabberApp() {
       ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
     }))
 
-    if (canProcess && (isIOS() || settings.verticalPad)) {
+    // Conservative iOS Photos bypass: skip expensive on-device WebCodecs when
+    // verticalPad is off AND the MP4 is strictly isom/mp42 + avc1 + SAR 1:1 +
+    // limited-range yuv420p (never skip on yuvj420p or iso5).
+    const needsProcess = canProcess && (
+      settings.verticalPad ||
+      (isIOS() && !(await isIosPhotosCompatibleMp4(blob)))
+    )
+    if (needsProcess) {
       try {
         await processOnDevice(id, blob, name, settings.verticalPad)
         return
@@ -1411,6 +1596,13 @@ export default function GrabberApp() {
         return
       }
 
+      if (!padTo9x16 && isIOS() && await isIosPhotosCompatibleMp4(rawBlob)) {
+        fileCache.current[id] = new File([rawBlob], name, { type: 'video/mp4' })
+        setFileReady(prev => ({ ...prev, [id]: true }))
+        delete cancelHandles.current[id]
+        return
+      }
+
       await processOnDevice(id, rawBlob, name, padTo9x16)
     } catch (err: any) {
       if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
@@ -1552,6 +1744,19 @@ export default function GrabberApp() {
   }
 
   const removeDownload = (id: string) => {
+    const handle = cancelHandles.current[id]
+    if (handle) {
+      try { handle.stop() } catch {}
+      try { handle.abort?.abort() } catch {}
+      try { handle.worker?.cancel() } catch {}
+      delete cancelHandles.current[id]
+    }
+    delete fileCache.current[id]
+    setFileReady(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
+    setSaveProgress(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
+    setSaveSpeed(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
+    setSaveEta(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
+    setInstantProgress(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
     setDownloads(prev => prev.filter(d => d.id !== id))
   }
 
@@ -1598,7 +1803,27 @@ export default function GrabberApp() {
   // Only terminal jobs: converting/subtitling videos and photo jobs still
   // pulling or re-encoding are active work, not "completed".
   const clearCompleted = () => {
-    setDownloads(prev => prev.filter(d => d.status !== 'done' && d.status !== 'error'))
+    const terminalIds: string[] = []
+    for (const d of downloads) {
+      const active = d.status === 'downloading' || d.status === 'converting' || d.status === 'subtitling'
+      const busy = active || saveProgress[d.id] !== undefined || !!instantProgress[d.id]
+      if (!busy && (d.status === 'done' || d.status === 'error')) {
+        terminalIds.push(d.id)
+      }
+    }
+    if (terminalIds.length > 0) {
+      for (const id of terminalIds) {
+        delete fileCache.current[id]
+        delete cancelHandles.current[id]
+      }
+      const drop = new Set(terminalIds)
+      setFileReady(prev => {
+        const n = { ...prev }
+        for (const id of terminalIds) delete n[id]
+        return n
+      })
+      setDownloads(prev => prev.filter(d => !drop.has(d.id)))
+    }
     for (const j of photoJobs) if (j.ready || j.status === 'error') removePhotoJob(j.id)
   }
 

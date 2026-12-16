@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { fetchVideoInfo, QueueFullError } from '@/lib/downloads'
+import {
+  fetchVideoInfo,
+  getCachedVideoInfo,
+  PhotoFallbackSignal,
+  QueueFullError,
+} from '@/lib/downloads'
 import {
   corsHeadersFor,
   isAllowedOrigin,
@@ -8,7 +13,7 @@ import {
   validatePublicUrl,
 } from '@/lib/security'
 import { clientIpFrom, infoLimiter } from '@/lib/rate-limit'
-import { checkTurnstileRequest } from '@/lib/turnstile'
+import { checkTurnstileRequest, hasTurnstileCredential } from '@/lib/turnstile'
 import { analytics } from '@/lib/analytics'
 
 export const dynamic = 'force-dynamic'
@@ -37,6 +42,13 @@ export async function GET(req: NextRequest) {
   }
 
   const ip = clientIpFrom(req)
+  if (!hasTurnstileCredential(req, ip)) {
+    return NextResponse.json(
+      { error: 'Human verification required. Please refresh the page.' },
+      { status: 403, headers },
+    )
+  }
+
   const rl = infoLimiter.check(ip)
   if (!rl.allowed) {
     return NextResponse.json(
@@ -49,15 +61,39 @@ export async function GET(req: NextRequest) {
   if (!ts.ok) {
     return NextResponse.json({ error: ts.error || 'Verification required.' }, { status: 403, headers })
   }
-  if (ts.setCookie) headers['Set-Cookie'] = ts.setCookie
+  if (ts.setCookie) {
+    headers['Set-Cookie'] = ts.setCookie
+    headers['x-grabber-verified'] = '1'
+  }
 
   const rawUrl = req.nextUrl.searchParams.get('url')
-  const checkedUrl = await validatePublicUrl(rawUrl)
+  const rawReferer = req.nextUrl.searchParams.get('referer')
+
+  // Syntactic SSRF/scheme validation first (<0.05ms) so infoCache hits skip DNS RTT.
+  const syntaxUrl = await validatePublicUrl(rawUrl, { resolveDns: false })
+  if (!syntaxUrl.ok) {
+    return NextResponse.json({ error: syntaxUrl.error }, { status: 400, headers })
+  }
+  const syntaxRef = await validateOptionalReferer(rawReferer, { resolveDns: false })
+  if (!syntaxRef.ok) {
+    return NextResponse.json({ error: syntaxRef.error }, { status: 400, headers })
+  }
+
+  const cached = getCachedVideoInfo(syntaxUrl.url)
+  if (cached) {
+    analytics.recordEvent('info', { url: syntaxUrl.url })
+    if (cached.some((v) => v.formats.some((f) => !!f.directUrl))) {
+      analytics.recordEvent('direct', { url: syntaxUrl.url })
+    }
+    return NextResponse.json({ videos: cached }, { headers: { ...headers, 'x-cache': 'HIT' } })
+  }
+
+  const checkedUrl = await validatePublicUrl(syntaxUrl.url)
   if (!checkedUrl.ok) {
     return NextResponse.json({ error: checkedUrl.error }, { status: 400, headers })
   }
 
-  const checkedReferer = await validateOptionalReferer(req.nextUrl.searchParams.get('referer'))
+  const checkedReferer = await validateOptionalReferer(syntaxRef.referer)
   if (!checkedReferer.ok) {
     return NextResponse.json({ error: checkedReferer.error }, { status: 400, headers })
   }
@@ -65,8 +101,15 @@ export async function GET(req: NextRequest) {
   try {
     const videos = await fetchVideoInfo(checkedUrl.url, 0, checkedReferer.referer)
     analytics.recordEvent('info', { url: checkedUrl.url })
-    return NextResponse.json({ videos }, { headers })
+    if (videos.some((v) => v.formats.some((f) => !!f.directUrl))) {
+      analytics.recordEvent('direct', { url: checkedUrl.url })
+    }
+    return NextResponse.json({ videos }, { headers: { ...headers, 'x-cache': 'MISS' } })
   } catch (err: any) {
+    if (err instanceof PhotoFallbackSignal) {
+      analytics.recordEvent('info', { url: checkedUrl.url })
+      return NextResponse.json({ videos: [], photoFallback: true }, { status: 200, headers })
+    }
     if (err instanceof QueueFullError) {
       return NextResponse.json({ error: err.message }, { status: 503, headers: { ...headers, 'Retry-After': '5' } })
     }

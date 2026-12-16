@@ -51,5 +51,6 @@ export async function POST(req: NextRequest) {
   }
 
   headers['Set-Cookie'] = buildSessionSetCookie(ip)
+  headers['x-grabber-verified'] = '1'
   return NextResponse.json({ ok: true, enabled: true }, { headers })
 }

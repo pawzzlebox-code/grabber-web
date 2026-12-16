@@ -147,19 +147,17 @@ test('SEC-01: validateFormatId allows standard selectors and blocks CLI flags/me
 })
 
 test('SEC-01/02: CLI invocations pass -- end-of-options before user URLs', () => {
-  const geturlSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/api/geturl/route.ts'), 'utf-8')
-  assert.match(geturlSrc, /args\.push\(\s*'--'\s*,\s*checkedUrl\.url\s*\)/)
-
   const photosSrc = fs.readFileSync(path.join(WEB_ROOT, 'lib/photos.ts'), 'utf-8')
   assert.match(photosSrc, /'--',\s*\r?\n\s*url,/)
 })
 
-test('SEC-04/05/06/07/08/09: personal endpoints and cookie/Groq/gallery coupling are removed', () => {
+test('SEC-04/05/06/07/08/09: personal endpoints, unbounded /api/geturl, and cookie/Groq/gallery coupling are removed', () => {
   const mustNotExist = [
     'app/api/desktop',
     'app/api/cookies',
     'app/api/grab',
     'app/api/gallery',
+    'app/api/geturl',
     'app/api/disk',
     'app/api/debug',
     'app/api/transcribe',

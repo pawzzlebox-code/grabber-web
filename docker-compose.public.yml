@@ -21,7 +21,8 @@ services:
     mem_limit: 512m
     pids_limit: 128
     networks:
-      - internal
+      internal:
+        ipv6_address: ${DOCKER_POT_IPV6:-2a02:c207:2384:8571:4000::20}
 
   web:
     build:
@@ -33,6 +34,13 @@ services:
         NEXT_PUBLIC_SUPPORT_URL: ${NEXT_PUBLIC_SUPPORT_URL:-}
         NEXT_PUBLIC_DMCA_EMAIL: ${NEXT_PUBLIC_DMCA_EMAIL:-}
     container_name: grabber-public
+    # Entrypoint programs `ip -6 route replace local <upper-/65> dev lo` and then
+    # permanently drops to UID/GID `node` with `--inh-caps=-all --bounding-set=-all`.
+    user: "0:0"
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv6.ip_nonlocal_bind: "1"
     restart: unless-stopped
     init: true
     env_file:
@@ -40,22 +48,26 @@ services:
     environment:
       BGUTIL_POT_BASE_URL: http://bgutil-pot:4416
       DATA_DIR: /data
+      # Place ephemeral media downloads on disk-backed container storage (/var/tmp)
+      # so multi-hundred-MB downloads never count against the RAM cgroup limit.
+      TMPDIR: /var/tmp
     ports:
       # Loopback-only host bind so /api/internal/health is reachable locally
       # by cron scripts but never directly from the public internet.
       - "127.0.0.1:3000:3000"
     depends_on:
       - bgutil-pot
-    mem_limit: 2g
+    mem_limit: 3g
     pids_limit: 256
-    # Dedicated ephemeral temp storage (wiped cleanly on container recreate)
+    # Small bounded RAM tmpfs for OS/IPC pipes (safely below mem_limit: 3g)
     tmpfs:
-      - /tmp:size=3G,mode=1777
+      - /tmp:size=256m,mode=1777
     volumes:
       # Persistent store for /admin analytics & bug reports (survives rebuilds)
       - grabber_data:/data
     networks:
-      - internal
+      internal:
+        ipv6_address: ${DOCKER_WEB_IPV6:-2a02:c207:2384:8571:4000::10}
 
   caddy:
     image: caddy:2-alpine
@@ -74,11 +86,20 @@ services:
       - web
     mem_limit: 256m
     networks:
-      - internal
+      internal:
+        ipv6_address: ${DOCKER_CADDY_IPV6:-2a02:c207:2384:8571:4000::30}
 
 networks:
   internal:
     driver: bridge
+    enable_ipv6: true
+    driver_opts:
+      com.docker.network.bridge.name: br-grabber
+      com.docker.network.bridge.gateway_mode_ipv6: routed
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+        - subnet: ${DOCKER_IPV6_SUBNET:-2a02:c207:2384:8571:4000::/80}
 
 volumes:
   caddy_data:

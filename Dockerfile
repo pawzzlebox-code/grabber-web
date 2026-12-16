@@ -1,25 +1,13 @@
 # syntax=docker/dockerfile:1
-FROM node:20-bookworm-slim AS base
 
-# Install Python extractors (yt-dlp + YouTube EJS solver + curl_cffi Chrome
-# impersonation + bgutil PO token plugin + gallery-dl), ffmpeg, and deno.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-      python3 python3-pip ffmpeg ca-certificates curl unzip && \
-    pip3 install --no-cache-dir --break-system-packages \
-      yt-dlp yt-dlp-ejs curl_cffi gallery-dl bgutil-ytdlp-pot-provider && \
-    curl -fsSL https://deno.land/install.sh | sh && \
-    mv /root/.deno/bin/deno /usr/local/bin/deno && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* /root/.deno
-
-# Install Node dependencies
-FROM base AS deps
+# Stage 1: Install Node dependencies (cached across daily extractor updates)
+FROM node:20-bookworm-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci || npm install
 
-# Build Next.js standalone app
-FROM base AS builder
+# Stage 2: Build Next.js standalone app (cached across daily extractor updates)
+FROM node:20-bookworm-slim AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -35,9 +23,18 @@ ENV NEXT_PUBLIC_DMCA_EMAIL=${NEXT_PUBLIC_DMCA_EMAIL}
 
 RUN npm run build
 
-# Production runtime — non-root user, explicit Python workers copy (fixes BUG-11)
-FROM base AS runner
+# Stage 3: Production runtime — OS tools cached, Next.js build copied, and
+# Python extractors placed in a final cache-bustable layer so daily cron runs
+# upgrade yt-dlp/gallery-dl in ~6s without rebuilding Next.js.
+FROM node:20-bookworm-slim AS runner
 WORKDIR /app
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      python3 python3-pip ffmpeg iproute2 ca-certificates curl unzip && \
+    curl -fsSL https://deno.land/install.sh | sh && \
+    mv /root/.deno/bin/deno /usr/local/bin/deno && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* /root/.deno
 
 ENV NODE_ENV=production
 ENV PYTHONUTF8=1
@@ -49,8 +46,19 @@ COPY --from=builder --chown=node:node /app/.next/standalone ./
 COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 COPY --from=builder --chown=node:node /app/public ./public
 COPY --from=builder --chown=node:node /app/workers ./workers
-RUN mkdir -p /data && chown node:node /data
+COPY --from=builder /app/scripts/docker-entrypoint.sh /usr/local/bin/grabber-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/grabber-entrypoint.sh && \
+    chmod 755 /usr/local/bin/grabber-entrypoint.sh && \
+    mkdir -p /data && chown node:node /data
 
+ARG EXTRACTOR_CACHE_BUST="initial"
+RUN echo "extractors:${EXTRACTOR_CACHE_BUST}" >/dev/null && \
+    pip3 install --no-cache-dir -U --break-system-packages \
+      yt-dlp yt-dlp-ejs curl_cffi gallery-dl bgutil-ytdlp-pot-provider
+
+# Default to non-root `node`; when Compose runs grabber-entrypoint.sh as root to
+# program the container's local IPv6 /65 AnyIP route, setpriv drops to `node`
+# and strips all capabilities permanently before starting `node server.js`.
 USER node
 
 EXPOSE 3000
@@ -58,4 +66,5 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD curl -fsS http://127.0.0.1:3000/api/internal/health >/dev/null || exit 1
 
+ENTRYPOINT ["/usr/local/bin/grabber-entrypoint.sh"]
 CMD ["node", "server.js"]

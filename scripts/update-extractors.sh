@@ -5,8 +5,8 @@
 #
 # Supports two deployment modes:
 #   - DEPLOY_MODE=docker (default when docker-compose.public.yml exists):
-#     rebuilds/restarts the `web` container once idle so Python workers pick up
-#     the newest pip packages cleanly.
+#     reuses cached Node/Next.js build layers and refreshes only the final
+#     Python extractor layer via EXTRACTOR_CACHE_BUST, then prunes dangling images.
 #   - DEPLOY_MODE=pm2: upgrades host pip packages in place and runs `pm2 restart grabber`.
 #
 # Crontab example (daily at 22:00 UTC):
@@ -42,12 +42,13 @@ wait_until_idle() {
 }
 
 if [ "$DEPLOY_MODE" = "docker" ]; then
-  echo "$(stamp) docker mode: rebuilding web image with latest extractors"
+  echo "$(stamp) docker mode: refreshing extractor layer (cached Next.js build)"
   cd "$APP_DIR" || exit 1
+  CACHE_BUST="$(date -u +%FT%H)"
   ENV_FILE="$APP_DIR/.env.public"
   if [ -f "$ENV_FILE" ]; then
     docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull bgutil-pot >/dev/null 2>&1 || true
-    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" build --no-cache web >/dev/null
+    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" build --build-arg EXTRACTOR_CACHE_BUST="$CACHE_BUST" web >/dev/null
     if wait_until_idle; then
       docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d web bgutil-pot >/dev/null
       echo "$(stamp) recreated web + bgutil-pot containers"
@@ -56,7 +57,7 @@ if [ "$DEPLOY_MODE" = "docker" ]; then
     fi
   else
     docker compose -f "$COMPOSE_FILE" pull bgutil-pot >/dev/null 2>&1 || true
-    docker compose -f "$COMPOSE_FILE" build --no-cache web >/dev/null
+    docker compose -f "$COMPOSE_FILE" build --build-arg EXTRACTOR_CACHE_BUST="$CACHE_BUST" web >/dev/null
     if wait_until_idle; then
       docker compose -f "$COMPOSE_FILE" up -d web bgutil-pot >/dev/null
       echo "$(stamp) recreated web + bgutil-pot containers"
@@ -64,6 +65,7 @@ if [ "$DEPLOY_MODE" = "docker" ]; then
       echo "$(stamp) still busy after 2h; new image built and ready for next restart"
     fi
   fi
+  docker image prune -f >/dev/null 2>&1 || true
   exit 0
 fi
 

@@ -17,6 +17,8 @@ const TRACKING_PARAMS = new Set([
   'pp',
   't',
   's',
+  'a',
+  'twclid',
   'ref',
   'ref_src',
   'ref_url',
@@ -54,8 +56,16 @@ export function canonicalizeCacheUrl(raw: string): string {
       }
     }
 
-    // Normalize twitter.com / x.com aliases
-    const normHost = host === 'twitter.com' ? 'x.com' : host
+    // Normalize twitter.com / x.com aliases & collapse all status URLs to /i/status/<id>
+    const normHost = (host === 'twitter.com' || host === 'fxtwitter.com' || host === 'vxtwitter.com' || host === 'fixupx.com')
+      ? 'x.com'
+      : host
+    if (normHost === 'x.com') {
+      const statusMatch = /\/status(?:es)?\/(\d+)/i.exec(u.pathname)
+      if (statusMatch) {
+        return `https://x.com/i/status/${statusMatch[1]}`
+      }
+    }
 
     // Strip tracking params & sort remaining params for deterministic keys
     const kept: Array<[string, string]> = []

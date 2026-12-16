@@ -8,6 +8,12 @@ import { BoundedCache } from './cache'
 import { canonicalizeCacheUrl } from './url-canonical'
 import { ipConcurrency, pickFallbackProxy, redactProxyUrl } from './rate-limit'
 import { analytics } from './analytics'
+import { mintStreamToken } from './turnstile'
+import {
+  displayHeight,
+  parseSyndicationTweetPayload,
+  parseVariantDimensions,
+} from './twitter-fast'
 
 // Upstream failures that indicate our direct/IPv6 egress was rate-limited or
 // blocked — worth retrying once through FALLBACK_PROXY_URLS when configured.
@@ -23,6 +29,13 @@ export class ServerBusyError extends Error {
   }
 }
 
+export class PhotoFallbackSignal extends Error {
+  constructor(message = 'No video could be found in this tweet.') {
+    super(message)
+    this.name = 'PhotoFallbackSignal'
+  }
+}
+
 export interface VideoInfo {
   id: string
   title: string
@@ -32,7 +45,15 @@ export interface VideoInfo {
   // resilient best-chain rather than a height cap.
   // `directUrl` (X only) is the complete MP4 that pill would download, on a
   // CDN the browser may fetch from itself — see buildFormats.
-  formats: { formatId: string; label: string; ext: string; filesize?: number; best?: boolean; directUrl?: string }[]
+  formats: {
+    formatId: string
+    label: string
+    ext: string
+    filesize?: number
+    best?: boolean
+    directUrl?: string
+    streamToken?: string
+  }[]
   url: string
   playlistIndex?: number
   // Author + publish date for the metadata row (e.g. "@AbsoluteBruno · Mar 12").
@@ -389,10 +410,16 @@ function syndicationToken(tweetId: string): string {
   return ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '')
 }
 
-function parseVariantHeight(variantUrl: string): number {
-  const m = /\/(\d{2,4})x(\d{2,4})\//.exec(variantUrl)
-  if (!m) return 0
-  return parseInt(m[2], 10) || 0
+function attachStreamTokens(videos: VideoInfo[]): VideoInfo[] {
+  const nowSec = Math.floor(Date.now() / 1000)
+  return videos.map((v) => ({
+    ...v,
+    formats: v.formats.map((f) =>
+      f.directUrl
+        ? { ...f, streamToken: mintStreamToken(f.directUrl, nowSec) }
+        : f,
+    ),
+  }))
 }
 
 /**
@@ -433,7 +460,9 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
     }
 
     if (videoMedia.length === 0) {
-      const hasPhotos = Array.isArray(tw.media?.photos) && tw.media.photos.length > 0
+      const hasPhotos =
+        (Array.isArray(tw.media?.photos) && tw.media.photos.length > 0) ||
+        (Array.isArray(tw.quote?.media?.photos) && tw.quote.media.photos.length > 0)
       return hasPhotos ? 'no_video' : null
     }
 
@@ -452,24 +481,39 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
     const videos: VideoInfo[] = []
     for (let i = 0; i < videoMedia.length; i++) {
       const m = videoMedia[i]
+      const isGif = m.type === 'gif'
+      const fbW = typeof m.width === 'number' ? m.width : 0
+      const fbH = typeof m.height === 'number' ? m.height : 0
+      const fbMinor = fbW > 0 && fbH > 0 ? Math.min(fbW, fbH) : (fbH || fbW)
+
       const rawVariants: any[] = Array.isArray(m.variants)
         ? m.variants
         : (Array.isArray(m.formats) ? m.formats : [])
 
       const mp4s = rawVariants
         .filter((v) => v && typeof v.url === 'string' && (v.content_type === 'video/mp4' || v.container === 'mp4'))
-        .map((v) => ({
-          url: v.url as string,
-          bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
-          height: parseVariantHeight(v.url) || (typeof m.height === 'number' ? m.height : 0),
-        }))
-        .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+        .map((v) => {
+          const parsed = parseVariantDimensions(v.url)
+          const minorDim = parsed.minorDim || fbMinor
+          const rawHeight = parsed.rawHeight || fbH || minorDim
+          return {
+            url: v.url as string,
+            bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
+            minorDim,
+            rawHeight,
+          }
+        })
+        .sort((a, b) => (b.minorDim - a.minorDim) || (b.bitrate - a.bitrate))
 
       if (mp4s.length === 0 && typeof m.url === 'string') {
+        const parsed = parseVariantDimensions(m.url)
+        const minorDim = parsed.minorDim || fbMinor
+        const rawHeight = parsed.rawHeight || fbH || minorDim
         mp4s.push({
           url: m.url,
           bitrate: 0,
-          height: parseVariantHeight(m.url) || (typeof m.height === 'number' ? m.height : 0),
+          minorDim,
+          rawHeight,
         })
       }
       if (mp4s.length === 0) return null
@@ -477,12 +521,14 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
       const seen = new Set<string>()
       const formats: VideoInfo['formats'] = []
       for (const v of mp4s) {
-        if (v.height >= 360) {
-          const label = displayHeight(v.height)
+        if (isGif || v.minorDim >= 360) {
+          const label = isGif
+            ? (v.minorDim > 0 ? `GIF · ${v.minorDim}p` : 'GIF')
+            : displayHeight(v.minorDim)
           if (!seen.has(label)) {
             seen.add(label)
             formats.push({
-              formatId: `b[height<=${v.height}]`,
+              formatId: v.rawHeight > 0 ? `b[height<=${v.rawHeight}]` : 'b',
               label,
               ext: 'mp4',
               directUrl: v.url,
@@ -493,9 +539,10 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
       if (formats.length > 0) {
         formats[0] = { ...formats[0], formatId: 'b', best: true, directUrl: mp4s[0].url }
       } else {
+        const fallbackLabel = mp4s[0].minorDim > 0 ? displayHeight(mp4s[0].minorDim) : 'Best Quality'
         formats.push({
           formatId: 'b',
-          label: 'Best Quality',
+          label: fallbackLabel,
           ext: 'mp4',
           best: true,
           directUrl: mp4s[0].url,
@@ -527,8 +574,8 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
 
 /**
  * Fast-path (~250ms) metadata lookup for X/Twitter video tweets using Twitter's
- * public syndication JSON endpoint, with automatic api.fxtwitter.com fallback
- * for EU-withheld / geo-blocked / age-gated tweets.
+ * public syndication JSON endpoint (including direct quote-tweet media parsing),
+ * with automatic api.fxtwitter.com fallback for EU-withheld / age-gated tweets.
  */
 async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video' | null> {
   const tweetId = extractTweetId(url)
@@ -544,110 +591,16 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
     })
     if (!res.ok) return await tryFxTwitterInfo(tweetId, url)
     const data = await res.json() as any
-    if (!data || data.__typename === 'TweetTombstone') {
-      // Often EU-withheld or age-gated on Contabo EU — fxtwitter resolves these cleanly!
+    const parsed = parseSyndicationTweetPayload(data, tweetId, url)
+    if (parsed === 'fallback_fx') {
       return await tryFxTwitterInfo(tweetId, url)
     }
-
-    const mediaList: any[] = Array.isArray(data.mediaDetails) ? data.mediaDetails : []
-    const videoMedia = mediaList.filter((m) => m && (m.type === 'video' || m.type === 'animated_gif'))
-
-    if (videoMedia.length === 0) {
-      if (data.quoted_tweet) return await tryFxTwitterInfo(tweetId, url)
-      if (mediaList.some((m) => m?.type === 'photo') || (Array.isArray(data.photos) && data.photos.length > 0)) {
-        return 'no_video'
-      }
-      return await tryFxTwitterInfo(tweetId, url)
-    }
-
-    const screenName = data.user?.screen_name ? `@${String(data.user.screen_name).replace(/^@/, '')}` : undefined
-    const uploader = screenName || data.user?.name || undefined
-    const rawText = typeof data.text === 'string'
-      ? data.text.replace(/\s*https:\/\/t\.co\/\w+\s*$/g, '').trim()
-      : ''
-    let uploadDate: string | undefined
-    if (typeof data.created_at === 'string') {
-      const d = new Date(data.created_at)
-      if (!Number.isNaN(d.getTime())) {
-        uploadDate = d.toISOString().slice(0, 10).replace(/-/g, '')
-      }
-    }
-
-    const videos: VideoInfo[] = []
-    for (let i = 0; i < videoMedia.length; i++) {
-      const m = videoMedia[i]
-      const variants: any[] = Array.isArray(m.video_info?.variants) ? m.video_info.variants : []
-      const mp4s = variants
-        .filter((v) => v && v.content_type === 'video/mp4' && typeof v.url === 'string')
-        .map((v) => ({
-          url: v.url as string,
-          bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
-          height: parseVariantHeight(v.url),
-        }))
-        .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
-
-      if (mp4s.length === 0) return await tryFxTwitterInfo(tweetId, url)
-
-      const seen = new Set<string>()
-      const formats: VideoInfo['formats'] = []
-      for (const v of mp4s) {
-        if (v.height >= 360) {
-          const label = displayHeight(v.height)
-          if (!seen.has(label)) {
-            seen.add(label)
-            formats.push({
-              formatId: `b[height<=${v.height}]`,
-              label,
-              ext: 'mp4',
-              directUrl: v.url,
-            })
-          }
-        }
-      }
-      if (formats.length > 0) {
-        formats[0] = { ...formats[0], formatId: 'b', best: true, directUrl: mp4s[0].url }
-      } else {
-        formats.push({
-          formatId: 'b',
-          label: 'Best Quality',
-          ext: 'mp4',
-          best: true,
-          directUrl: mp4s[0].url,
-        })
-      }
-
-      const durMs = typeof m.video_info?.duration_millis === 'number' ? m.video_info.duration_millis : 0
-      const cleanTitle = rawText || (screenName ? `${screenName} video` : `X video ${i + 1}`)
-      videos.push({
-        id: videoMedia.length > 1 ? `${tweetId}_${i + 1}` : tweetId,
-        title: cleanTitle.slice(0, 180),
-        thumbnail: typeof m.media_url_https === 'string' ? m.media_url_https : '',
-        duration: durMs > 0 ? Math.round(durMs / 1000) : 0,
-        formats,
-        url,
-        playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
-        uploader,
-        uploadDate,
-      })
-    }
-
-    return videos.length > 0 ? videos : await tryFxTwitterInfo(tweetId, url)
+    return parsed
   } catch {
     return await tryFxTwitterInfo(tweetId, url)
   } finally {
     clearTimeout(timer)
   }
-}
-
-// Display-normalize odd encoder rungs (538p → 540p) while keeping the real
-// height in the format selector. Snaps to a standard rung when within 5%,
-// otherwise rounds to the nearest 10.
-const STD_HEIGHTS = [144, 240, 360, 480, 540, 720, 1080, 1440, 2160, 4320]
-function displayHeight(h: number): string {
-  for (const s of STD_HEIGHTS) {
-    if (Math.abs(h - s) / s <= 0.05) return `${s}p`
-  }
-  return `${Math.round(h / 10) * 10}p`
 }
 
 function buildFormats(json: any, twitter: boolean): VideoInfo['formats'] {
@@ -657,24 +610,31 @@ function buildFormats(json: any, twitter: boolean): VideoInfo['formats'] {
   // Best quality — use 'b' for Twitter (pre-merged MP4s), broader fallback for others
   const bestFormat = twitter ? 'b' : 'bestvideo*+bestaudio/best'
 
+  const minorOf = (f: any): number =>
+    (typeof f.width === 'number' && f.width > 0 && typeof f.height === 'number' && f.height > 0)
+      ? Math.min(f.width, f.height)
+      : (f.height || 0)
+
   const videoFormats = (json.formats || [])
     .filter((f: any) => f.vcodec !== 'none' && f.height)
-    // Height desc, and within a height put H.264 (avc1) first — the worker's
+    // Minor-dimension desc, and within a rung put H.264 (avc1) first — the worker's
     // format_sort will download the H.264 copy when one exists, so the size
     // shown on the picker button should be the H.264 variant's size.
-    .sort((a: any, b: any) => (b.height || 0) - (a.height || 0)
+    .sort((a: any, b: any) => (minorOf(b) - minorOf(a))
+      || ((b.height || 0) - (a.height || 0))
       || Number(String(b.vcodec || '').startsWith('avc')) - Number(String(a.vcodec || '').startsWith('avc')))
 
   for (const f of videoFormats) {
-    const key = `${f.height}p`
-    if (!seen.has(key) && f.height >= 360) {
-      seen.add(key)
+    const minor = minorOf(f)
+    const label = displayHeight(minor)
+    if (!seen.has(label) && minor >= 360) {
+      seen.add(label)
       const fmtId = twitter
         ? `b[height<=${f.height}]`
         : `bestvideo[height<=${f.height}]+bestaudio/best[height<=${f.height}]`
       // HLS/DASH formats usually report filesize_approx (not filesize), so
       // fall back to it — otherwise the size never shows on the picker button.
-      formats.push({ formatId: fmtId, label: displayHeight(f.height), ext: f.ext || 'mp4', filesize: f.filesize || f.filesize_approx || undefined })
+      formats.push({ formatId: fmtId, label, ext: f.ext || 'mp4', filesize: f.filesize || f.filesize_approx || undefined })
     }
   }
 
@@ -697,11 +657,11 @@ function buildFormats(json: any, twitter: boolean): VideoInfo['formats'] {
   if (twitter) {
     const progressive = (json.formats || [])
       .filter((f: any) => f.protocol === 'https' && f.height && f.url)
-      .sort((a: any, b: any) => (b.height || 0) - (a.height || 0))
+      .sort((a: any, b: any) => (minorOf(b) - minorOf(a)) || ((b.height || 0) - (a.height || 0)))
     for (const fmt of formats) {
       const match = fmt.best
         ? progressive[0]
-        : progressive.find((f: any) => displayHeight(f.height) === fmt.label)
+        : progressive.find((f: any) => displayHeight(minorOf(f)) === fmt.label)
       if (match) fmt.directUrl = match.url
     }
   }
@@ -734,6 +694,16 @@ const infoCache = new BoundedCache<VideoInfo[]>(500, INFO_CACHE_TTL_MS)
 
 export function clearInfoCache(): void {
   infoCache.clear()
+}
+
+/**
+ * Look up a canonicalized URL in `infoCache` before performing DNS resolution.
+ * Only URLs that previously passed full SSRF + DNS checks ever enter `infoCache`.
+ * Refreshes short-lived HMAC `streamToken`s on cached `directUrl` entries.
+ */
+export function getCachedVideoInfo(url: string): VideoInfo[] | undefined {
+  const cached = infoCache.get(canonicalizeCacheUrl(url))
+  return cached ? attachStreamTokens(cached) : undefined
 }
 
 function buildVideoInfo(json: any, twitter: boolean, fallbackUrl: string, index?: number): VideoInfo {
@@ -772,18 +742,18 @@ export async function fetchVideoInfo(
   const cacheKey = canonicalizeCacheUrl(url)
   const cached = infoCache.get(cacheKey)
   if (cached) {
-    return cached
+    return attachStreamTokens(cached)
   }
 
   const twitter = isTwitterUrl(url)
   if (twitter && attempt === 0 && !overrideProxy) {
     const fast = await tryFastTwitterInfo(url)
     if (fast === 'no_video') {
-      throw new Error('No video could be found in this tweet.')
+      throw new PhotoFallbackSignal('No video could be found in this tweet.')
     }
     if (fast && fast.length > 0) {
       infoCache.set(cacheKey, fast)
-      return fast
+      return attachStreamTokens(fast)
     }
   }
   const proxyA = proxyArgs(url)
@@ -818,7 +788,7 @@ export async function fetchVideoInfo(
                 return
               }
               infoCache.set(cacheKey, videos)
-              resolve(videos)
+              resolve(attachStreamTokens(videos))
             } catch (e: any) {
               console.error('[info] parse error:', e?.message)
               reject(new Error('Failed to parse video info'))
@@ -843,6 +813,10 @@ export async function fetchVideoInfo(
               setTimeout(() => {
                 fetchVideoInfo(url, attempt + 1, referer, overrideProxy, triedFallbackProxy).then(resolve).catch(reject)
               }, RETRY_DELAY_MS * (attempt + 1))
+              return
+            }
+            if (twitter && /no video could be found|there is no video/i.test(message)) {
+              reject(new PhotoFallbackSignal('No video could be found in this tweet.'))
               return
             }
             reject(new Error(sanitizePublicError(message)))

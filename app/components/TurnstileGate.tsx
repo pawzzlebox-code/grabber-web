@@ -3,7 +3,7 @@
 import { useEffect, useRef } from 'react'
 import {
   TURNSTILE_SITE_KEY,
-  exchangeTurnstileToken,
+  isSessionFresh,
   registerTurnstileRequester,
 } from '@/lib/turnstile-client'
 
@@ -19,14 +19,15 @@ declare global {
 }
 
 const SCRIPT_ID = 'cf-turnstile-script'
+const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
 
 /**
  * Cloudflare Turnstile widget mounted once at app root.
  *
- * Uses `appearance: 'interaction-only'` in a real (non-`display: none`) DOM
- * container so iOS Safari always loads the challenge iframe, works with both
- * Invisible and Managed widgets, auto-verifies silently on page load, and
- * stays visually invisible unless Cloudflare explicitly requests interaction.
+ * - Skips mounting/executing completely on page load when `isSessionFresh()` is
+ *   true (eliminates redundant PoW + `/api/verify` spam on tab reloads).
+ * - On a cold session (or lazy 403 recovery), renders `appearance: 'interaction-only'`
+ *   so the token is ready to attach inline via `x-turnstile-token` on the first API call.
  */
 export default function TurnstileGate() {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -34,7 +35,7 @@ export default function TurnstileGate() {
   const pendingRef = useRef<Array<(token: string | null) => void>>([])
   const latestTokenRef = useRef<string | null>(null)
   const needsResetRef = useRef(false)
-  const scriptReadyRef = useRef(false)
+  const mountingOnLoadRef = useRef(false)
 
   useEffect(() => {
     if (!TURNSTILE_SITE_KEY) return
@@ -48,7 +49,6 @@ export default function TurnstileGate() {
 
     const mountWidget = () => {
       if (disposed || !containerRef.current || !window.turnstile || widgetIdRef.current) return
-      scriptReadyRef.current = true
       try {
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: TURNSTILE_SITE_KEY,
@@ -56,12 +56,16 @@ export default function TurnstileGate() {
           execution: 'render',
           theme: 'dark',
           callback: (token: string) => {
-            // Single-use token is immediately exchanged once for the 30-min cookie;
-            // any future request after session expiry must reset for a fresh token.
-            latestTokenRef.current = null
-            needsResetRef.current = true
-            void exchangeTurnstileToken(token)
-            resolveAll(token)
+            if (pendingRef.current.length > 0) {
+              // Hand directly to waiting caller(s); mark consumed so next request resets.
+              latestTokenRef.current = null
+              needsResetRef.current = true
+              resolveAll(token)
+            } else {
+              // Stash fresh pre-solved cold token for the user's first API call.
+              latestTokenRef.current = token
+              needsResetRef.current = false
+            }
           },
           'error-callback': (code?: unknown) => {
             if (typeof console !== 'undefined') {
@@ -89,9 +93,55 @@ export default function TurnstileGate() {
       }
     }
 
+    const ensureScriptAndMount = () => {
+      if (disposed) return
+      if (window.turnstile) {
+        mountWidget()
+        return
+      }
+      const existing = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null
+      if (existing) {
+        if (!mountingOnLoadRef.current) {
+          mountingOnLoadRef.current = true
+          const pollStart = Date.now()
+          const checkReady = () => {
+            if (disposed) return
+            if (window.turnstile) {
+              mountingOnLoadRef.current = false
+              mountWidget()
+            } else if (Date.now() - pollStart < 10_000) {
+              setTimeout(checkReady, 50)
+            } else {
+              mountingOnLoadRef.current = false
+              resolveAll(null)
+            }
+          }
+          existing.addEventListener('load', () => {
+            mountingOnLoadRef.current = false
+            mountWidget()
+          }, { once: true })
+          existing.addEventListener('error', () => {
+            mountingOnLoadRef.current = false
+            resolveAll(null)
+          }, { once: true })
+          checkReady()
+        }
+        return
+      }
+      const s = document.createElement('script')
+      s.id = SCRIPT_ID
+      s.src = SCRIPT_SRC
+      s.async = true
+      s.defer = true
+      s.onload = mountWidget
+      s.onerror = () => resolveAll(null)
+      document.head.appendChild(s)
+    }
+
     registerTurnstileRequester(() => {
       if (latestTokenRef.current && !needsResetRef.current) {
         const tok = latestTokenRef.current
+        latestTokenRef.current = null
         needsResetRef.current = true
         return Promise.resolve(tok)
       }
@@ -110,8 +160,6 @@ export default function TurnstileGate() {
 
         pendingRef.current.push(onToken)
 
-        // If the widget is already mounted and its previous token was used/expired,
-        // reset it so Turnstile issues a fresh token automatically.
         if (widgetIdRef.current && window.turnstile && needsResetRef.current) {
           needsResetRef.current = false
           try {
@@ -122,30 +170,16 @@ export default function TurnstileGate() {
             clearTimeout(timeout)
             resolve(null)
           }
-        } else if (window.turnstile && !widgetIdRef.current) {
-          mountWidget()
+        } else if (!widgetIdRef.current) {
+          ensureScriptAndMount()
         }
-        // Otherwise: script is still loading or initial render check is already
-        // in progress — onToken will be resolved as soon as callback fires.
       })
     })
 
-    if (window.turnstile) {
-      mountWidget()
-    } else {
-      const existing = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null
-      if (existing) {
-        existing.addEventListener('load', mountWidget, { once: true })
-      } else {
-        const s = document.createElement('script')
-        s.id = SCRIPT_ID
-        s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-        s.async = true
-        s.defer = true
-        s.onload = mountWidget
-        s.onerror = () => resolveAll(null)
-        document.head.appendChild(s)
-      }
+    // Only pre-solve Turnstile on page load when the session is COLD.
+    // Warm sessions skip widget execution completely until expiry / 403.
+    if (!isSessionFresh()) {
+      ensureScriptAndMount()
     }
 
     return () => {

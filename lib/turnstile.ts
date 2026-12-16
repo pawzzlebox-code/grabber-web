@@ -83,6 +83,59 @@ function readCookie(cookieHeader: string | null, name: string): string | undefin
   return undefined
 }
 
+const STREAM_TOKEN_TTL_SEC = 1800 // 30 min
+
+/**
+ * Mint an HMAC-signed token authorizing `/api/stream` to proxy a specific
+ * `directUrl` (prevents open-proxy abuse while enabling zero-disk CDN fallback).
+ */
+export function mintStreamToken(
+  directUrl: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  ttlSec = STREAM_TOKEN_TTL_SEC,
+): string {
+  const cleanUrl = (directUrl || '').trim()
+  const exp = nowSec + Math.max(60, ttlSec)
+  const sig = signPayload(`stream:${exp}:${cleanUrl}`)
+  return `${exp}.${sig}`
+}
+
+export function verifyStreamToken(
+  token: string | undefined | null,
+  directUrl: string | undefined | null,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!token || !directUrl) return false
+  const dot = token.indexOf('.')
+  if (dot <= 0 || dot === token.length - 1) return false
+  const expStr = token.slice(0, dot)
+  const sig = token.slice(dot + 1)
+  const exp = parseInt(expStr, 10)
+  if (!Number.isFinite(exp) || exp <= nowSec) return false
+
+  const expectedSig = signPayload(`stream:${expStr}:${directUrl.trim()}`)
+  const a = Buffer.from(sig, 'utf-8')
+  const b = Buffer.from(expectedSig, 'utf-8')
+  if (a.length !== b.length) return false
+  return crypto.timingSafeEqual(a, b)
+}
+
+/**
+ * Fast, zero-network precheck used before charging per-IP rate limiters:
+ * returns true if Turnstile is disabled, a valid session cookie is present,
+ * or a fresh `x-turnstile-token` header is attached for inline verification.
+ */
+export function hasTurnstileCredential(
+  req: Pick<NextRequest, 'headers'>,
+  ip = '',
+): boolean {
+  if (!isTurnstileEnabled()) return true
+  const cookieToken = readCookie(req.headers.get('cookie'), TURNSTILE_COOKIE_NAME)
+  if (verifySessionToken(cookieToken, ip)) return true
+  const headerToken = (req.headers.get('x-turnstile-token') || '').trim()
+  return headerToken.length > 0
+}
+
 export async function verifyTurnstileToken(
   token: string,
   ip: string,

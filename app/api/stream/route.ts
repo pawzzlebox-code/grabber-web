@@ -1,6 +1,7 @@
-// Disk-free streaming proxy for progressive media URLs whose CDN blocks browser
-// CORS (Phase 2A). Streams bytes straight from upstream to the client without
-// touching server disk; validates every redirect hop against SSRF.
+// Disk-free, HMAC-authenticated streaming proxy for progressive media URLs
+// whose CDN blocks browser CORS or gets throttled over ISP IPv4 DPI.
+// Streams bytes straight from upstream to the client without touching server
+// disk; `fetchValidatedMediaStream` validates hop 0 and every redirect hop against SSRF.
 
 import { NextRequest, NextResponse } from 'next/server'
 import {
@@ -12,6 +13,7 @@ import {
 } from '@/lib/security'
 import { fetchValidatedMediaStream, StreamProxyError } from '@/lib/stream-proxy'
 import { clientIpFrom, streamLimiter } from '@/lib/rate-limit'
+import { verifyStreamToken } from '@/lib/turnstile'
 
 export const dynamic = 'force-dynamic'
 
@@ -29,17 +31,33 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
   }
   const cors = corsHeadersFor(origin, 'GET, OPTIONS')
+
+  const rawUrl = req.nextUrl.searchParams.get('url')
+  const streamToken = req.nextUrl.searchParams.get('token')
+
+  // Syntactic URL check only here (0 DNS calls) — `fetchValidatedMediaStream`
+  // performs full DNS + private-IP SSRF validation on hop 0 and every redirect hop.
+  const syntaxUrl = await validatePublicUrl(rawUrl, { resolveDns: false })
+  if (!syntaxUrl.ok) {
+    return NextResponse.json({ error: syntaxUrl.error }, { status: 400, headers: cors })
+  }
+
+  if (
+    !verifyStreamToken(streamToken, rawUrl) &&
+    !verifyStreamToken(streamToken, syntaxUrl.url)
+  ) {
+    return NextResponse.json(
+      { error: 'Invalid or expired stream token.' },
+      { status: 403, headers: cors },
+    )
+  }
+
   const rl = streamLimiter.check(clientIpFrom(req))
   if (!rl.allowed) {
     return NextResponse.json(
       { error: 'Too many stream requests. Please wait a moment.' },
       { status: 429, headers: { ...cors, 'Retry-After': String(rl.retryAfterSec) } },
     )
-  }
-
-  const checkedUrl = await validatePublicUrl(req.nextUrl.searchParams.get('url'))
-  if (!checkedUrl.ok) {
-    return NextResponse.json({ error: checkedUrl.error }, { status: 400, headers: cors })
   }
 
   const checkedRef = await validateOptionalReferer(req.nextUrl.searchParams.get('referer'))
@@ -53,7 +71,7 @@ export async function GET(req: NextRequest) {
 
   try {
     const { response } = await fetchValidatedMediaStream({
-      url: checkedUrl.url,
+      url: syntaxUrl.url,
       referer: checkedRef.referer,
       range: req.headers.get('range'),
       signal: req.signal,

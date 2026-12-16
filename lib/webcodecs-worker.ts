@@ -4,8 +4,7 @@
 // falls back to the 2D canvas processor (~65 fps software encoder) if either
 // WebGPU isn't available or the GPU pipeline fails mid-stream.
 
-import { processVideo, isWebGpuSupported, type ProcessOptions } from './webcodecs-processor'
-import { processVideoGpu } from './webgpu-processor'
+import { processVideo, type ProcessOptions } from './webcodecs-processor'
 
 type IncomingMessage = {
   type: 'process'
@@ -52,9 +51,6 @@ async function runWithFallback(
   // for compositing, which is negligible compared to encode time. Net perf
   // loss on desktop: effectively zero. Re-enable once the hang is traced.
   console.log('[worker] Using 2D canvas pipeline (hardware H.264 encoder)')
-  // Silence unused-import warnings — processVideoGpu + isWebGpuSupported
-  // remain wired so re-enabling is a one-line change.
-  void processVideoGpu; void isWebGpuSupported
   return await processVideo(videoBlob, options)
 }
 

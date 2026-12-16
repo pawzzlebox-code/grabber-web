@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Upload, Loader, AlertCircle, X, Download } from 'lucide-react'
 import { runWorker } from '@/lib/webcodecs-client'
-import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
+import { isWebCodecsSupported } from '@/lib/webcodecs-support'
 
 // Above this the tab risks an out-of-memory crash: processing holds the source
 // and the encoded result in memory at once. iOS Safari gives up far sooner

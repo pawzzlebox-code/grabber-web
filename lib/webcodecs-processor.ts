@@ -5,7 +5,10 @@
 import {
   Input,
   BlobSource,
-  ALL_FORMATS,
+  MP4,
+  QTFF,
+  MATROSKA,
+  WEBM,
   Output,
   Mp4OutputFormat,
   BufferTarget,
@@ -17,7 +20,11 @@ import {
   QUALITY_HIGH,
 } from 'mediabunny'
 import { parseSrt, splitLongCues, type Subtitle, type SubtitleStyle } from './srt-parser'
-import { POPPINS_BOLD_WOFF2_BASE64 } from './poppins-bold-data'
+import { isWebCodecsSupported, isWebGpuSupported } from './webcodecs-support'
+
+export { isWebCodecsSupported, isWebGpuSupported }
+
+export const VIDEO_INPUT_FORMATS = [MP4, QTFF, MATROSKA, WEBM]
 
 export interface ProcessOptions {
   padTo9x16: boolean
@@ -26,87 +33,22 @@ export interface ProcessOptions {
   onProgress: (pct: number, stage: string) => void
 }
 
-/** Feature-detect WebCodecs video encode + decode support. */
-export async function isWebCodecsSupported(): Promise<boolean> {
-  if (typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined') {
-    console.warn('[webcodecs] VideoEncoder/VideoDecoder not in window')
-    return false
-  }
-  // Probe multiple H.264 profiles — the mediabunny encoder will pick whichever
-  // one the browser accepts at runtime, so we just need ANY of them to work.
-  // `prefer-hardware` is dropped here because that hint alone can cause some
-  // Chrome versions to report `supported: false` on perfectly capable GPUs.
-  const codecs = ['avc1.640028', 'avc1.4d401e', 'avc1.42E01E', 'avc1.64001f']
-  try {
-    let encodeOk: string | null = null
-    for (const codec of codecs) {
-      try {
-        const res = await VideoEncoder.isConfigSupported({
-          codec, width: 720, height: 1280, framerate: 30, bitrate: 5_000_000,
-        })
-        if (res.supported) { encodeOk = codec; break }
-      } catch {}
-    }
-    let decodeOk: string | null = null
-    for (const codec of codecs) {
-      try {
-        const res = await VideoDecoder.isConfigSupported({ codec })
-        if (res.supported) { decodeOk = codec; break }
-      } catch {}
-    }
-    if (!encodeOk || !decodeOk) {
-      console.warn(`[webcodecs] no H.264 profile worked — encode=${encodeOk} decode=${decodeOk}`)
-      return false
-    }
-    console.log(`[webcodecs] ok: encode=${encodeOk} decode=${decodeOk}`)
-    return true
-  } catch (e: any) {
-    console.warn('[webcodecs] detection threw:', e?.message || e)
-    return false
-  }
-}
-
-/** Feature-detect WebGPU with importExternalTexture support (needed for the
- *  zero-copy GPU compositing path). Safari 26+, Chrome 113+, Edge 113+.
- *  Logs a specific reason when it returns false so the debug panel shows
- *  what exactly is missing (helpful for users on iOS without Web Inspector). */
-export async function isWebGpuSupported(): Promise<boolean> {
-  try {
-    const nav = globalThis.navigator as Navigator & { gpu?: { requestAdapter: (opts?: unknown) => Promise<unknown> } }
-    if (!nav?.gpu) {
-      console.log('[webgpu] navigator.gpu is undefined — browser/OS too old (need iOS 26+ / Safari 26+ / Chrome 113+)')
-      return false
-    }
-    const adapter = await nav.gpu.requestAdapter()
-    if (!adapter) {
-      console.log('[webgpu] navigator.gpu present but requestAdapter() returned null — feature flag may be off (Safari → Settings → Feature Flags → WebGPU) or GPU is unsupported')
-      return false
-    }
-    console.log('[webgpu] Adapter acquired — WebGPU available')
-    return true
-  } catch (err: any) {
-    console.log('[webgpu] Detection threw:', err?.message || err)
-    return false
-  }
-}
-
 // --- Subtitle font loading ---
-// Poppins Bold is inlined as base64 in poppins-bold-data.ts — no network fetch
-// ever happens. This eliminates an entire class of failure (404s, DNS, CORS,
-// Cloudflare tunnel buffering). The canvas still needs the font registered
-// with self.fonts before drawing, but that's a synchronous-ish local decode.
+// Poppins Bold is lazy-loaded from poppins-bold-data.ts ONLY when burnSubtitles
+// is enabled, keeping the worker bundle slim for normal transcode / 9:16 pad runs.
 let poppinsLoadPromise: Promise<boolean> | null = null
 export function ensurePoppinsLoaded(): Promise<boolean> {
   if (poppinsLoadPromise) return poppinsLoadPromise
   poppinsLoadPromise = (async () => {
     try {
+      const { POPPINS_BOLD_WOFF2_BASE64 } = await import('./poppins-bold-data')
       const bin = atob(POPPINS_BOLD_WOFF2_BASE64)
       const bytes = new Uint8Array(bin.length)
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
       const face = new FontFace('Poppins', bytes.buffer, { weight: '700', style: 'normal' })
       await face.load()
       ;(self as any).fonts?.add?.(face)
-      console.log('[font] Poppins loaded OK (inlined)')
+      console.log('[font] Poppins loaded OK (lazy-inlined)')
       return true
     } catch (err: any) {
       console.warn('[font] Poppins inline load failed, using system fallback:', err?.message || err)
@@ -353,7 +295,7 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
 
   // ---------- Read side ----------
   const input = new Input({
-    formats: ALL_FORMATS,
+    formats: VIDEO_INPUT_FORMATS,
     source: new BlobSource(videoBlob),
   })
 

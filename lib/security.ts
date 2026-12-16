@@ -276,7 +276,7 @@ const SAFE_FORMAT_PATTERNS: RegExp[] = [
 
 /**
  * Whitelist validation for yt-dlp formatId selectors. Prevents passing CLI flags
- * or arbitrary selector expressions through /api/download or /api/geturl.
+ * or arbitrary selector expressions through /api/download.
  */
 export function validateFormatId(raw: unknown): { ok: true; formatId?: string } | { ok: false; error: string } {
   if (raw === undefined || raw === null || raw === '') {
@@ -332,6 +332,7 @@ export function corsHeadersFor(
     'Access-Control-Allow-Origin': normalized,
     'Access-Control-Allow-Methods': methods,
     'Access-Control-Allow-Headers': 'Content-Type, x-turnstile-token',
+    'Access-Control-Expose-Headers': 'x-grabber-verified',
     'Access-Control-Allow-Credentials': 'true',
     'Vary': 'Origin',
   }

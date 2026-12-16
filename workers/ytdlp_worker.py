@@ -23,6 +23,7 @@ import json
 import traceback
 import ipaddress
 import secrets
+import socket
 
 # Force UTF-8 to match the previous CLI env vars
 os.environ.setdefault('PYTHONUTF8', '1')
@@ -117,9 +118,9 @@ DEFAULT_MAX_DURATION = int(os.environ.get('MAX_DURATION_SEC', '2700'))
 def pick_source_address(prefix_str=None):
     """Pick a random IPv6 address from IPV6_ROTATE_PREFIX (e.g. a routed /64).
 
-    Lets the server bind a fresh source IPv6 per extraction/download when
-    hosted on a VPS with a routed /64 subnet (ip -6 route add local <prefix>
-    dev lo + net.ipv6.ip_nonlocal_bind=1), drastically reducing upstream 429s.
+    When host_bits >= 2 (e.g. /64), pins the highest host bit to 1 so picked
+    addresses always land in the upper half-subnet (e.g. :8000::/65) routed into
+    the container namespace, avoiding any collision with host ::1 or bridge IPs.
     Returns None when unconfigured or invalid.
     """
     raw = (prefix_str if prefix_str is not None else os.environ.get('IPV6_ROTATE_PREFIX', '')).strip()
@@ -130,7 +131,11 @@ def pick_source_address(prefix_str=None):
         host_bits = 128 - net.prefixlen
         if host_bits <= 0:
             return str(net.network_address)
-        host = secrets.randbits(host_bits) or 1
+        if host_bits >= 2:
+            low = secrets.randbits(host_bits - 1) or 1
+            host = (1 << (host_bits - 1)) | low
+        else:
+            host = secrets.randbits(host_bits) or 1
         return str(ipaddress.IPv6Address(int(net.network_address) | host))
     except Exception:
         return None
@@ -159,12 +164,47 @@ def is_twitter_url(url):
         return False
 
 
-def build_extractor_args(pot_base_url=None):
-    """Configure bgutil-ytdlp-pot-provider when BGUTIL_POT_BASE_URL is set."""
-    base = (pot_base_url if pot_base_url is not None else os.environ.get('BGUTIL_POT_BASE_URL', '')).strip()
+def resolve_pot_base_url(base_url, source_address=None):
+    """Ensure bgutil-pot sidecar URL uses an IPv6 literal when source_address is IPv6.
+
+    bgutil-ytdlp-pot-provider uses yt-dlp's own HTTP stack (which binds
+    opts['source_address']) to query /ping and /get_pot. Binding an AF_INET6
+    source_address against an IPv4 A record fails; resolving the sidecar's AAAA
+    address guarantees AF_INET6 -> AF_INET6 connectivity on dual-stack Docker bridges.
+    """
+    base = (base_url or '').strip()
+    if not base or not source_address or ':' not in source_address:
+        return base
+    try:
+        from urllib.parse import urlparse, urlunparse
+        parsed = urlparse(base)
+        host = parsed.hostname
+        if not host or ':' in host:
+            return base
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        infos = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM)
+        if not infos:
+            return base
+        ipv6_addr = infos[0][4][0]
+        netloc = f'[{ipv6_addr}]:{parsed.port}' if parsed.port else f'[{ipv6_addr}]'
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    except Exception:
+        return base
+
+
+def build_extractor_args(pot_base_url=None, source_address=None):
+    """Configure bgutil-ytdlp-pot-provider + webpo-capable YouTube client when BGUTIL_POT_BASE_URL is set."""
+    raw = pot_base_url if pot_base_url is not None else os.environ.get('BGUTIL_POT_BASE_URL', '')
+    base = resolve_pot_base_url(raw, source_address)
     if not base:
         return {}
-    return {'youtubepot-bgutilhttp': {'base_url': [base]}}
+    return {
+        'youtubepot-bgutilhttp': {'base_url': [base]},
+        'youtube': {
+            'player_client': ['default', 'mweb'],
+            'fetch_pot': ['auto'],
+        },
+    }
 
 
 def make_match_filter(max_duration):
@@ -264,6 +304,7 @@ def run_download(cmd):
         }]
     if cmd.get('playlist_items'):
         opts['playlist_items'] = str(cmd['playlist_items'])
+    src_ip = None
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
     else:
@@ -271,7 +312,7 @@ def run_download(cmd):
         if src_ip:
             opts['source_address'] = src_ip
     if yt:
-        ext_args = build_extractor_args()
+        ext_args = build_extractor_args(source_address=src_ip)
         if ext_args:
             opts['extractor_args'] = ext_args
     # Direct media links (.m3u8/.mp4 pasted straight in) usually sit behind a
@@ -346,6 +387,7 @@ def run_extract_info(cmd):
         opts['remote_components'] = ['ejs:github']
     if impersonate is not None:
         opts['impersonate'] = impersonate
+    src_ip = None
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
     else:
@@ -353,7 +395,7 @@ def run_extract_info(cmd):
         if src_ip:
             opts['source_address'] = src_ip
     if yt:
-        ext_args = build_extractor_args()
+        ext_args = build_extractor_args(source_address=src_ip)
         if ext_args:
             opts['extractor_args'] = ext_args
     hdrs = build_http_headers(cmd)

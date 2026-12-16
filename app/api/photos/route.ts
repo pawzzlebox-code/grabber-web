@@ -8,7 +8,7 @@ import {
   validatePublicUrl,
 } from '@/lib/security'
 import { clientIpFrom, downloadLimiter, ipConcurrency } from '@/lib/rate-limit'
-import { checkTurnstileRequest } from '@/lib/turnstile'
+import { checkTurnstileRequest, hasTurnstileCredential } from '@/lib/turnstile'
 import { analytics } from '@/lib/analytics'
 
 export const dynamic = 'force-dynamic'
@@ -37,6 +37,13 @@ export async function POST(req: NextRequest) {
   }
 
   const ip = clientIpFrom(req)
+  if (!hasTurnstileCredential(req, ip)) {
+    return NextResponse.json(
+      { error: 'Human verification required. Please refresh the page.' },
+      { status: 403, headers },
+    )
+  }
+
   const rl = downloadLimiter.check(ip)
   if (!rl.allowed) {
     return NextResponse.json(
@@ -49,7 +56,10 @@ export async function POST(req: NextRequest) {
   if (!ts.ok) {
     return NextResponse.json({ error: ts.error || 'Verification required.' }, { status: 403, headers })
   }
-  if (ts.setCookie) headers['Set-Cookie'] = ts.setCookie
+  if (ts.setCookie) {
+    headers['Set-Cookie'] = ts.setCookie
+    headers['x-grabber-verified'] = '1'
+  }
 
   let acquiredId: string | null = null
   try {

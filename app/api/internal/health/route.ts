@@ -5,7 +5,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { activeDownloadCount, diskStats, downloadsDirBytes } from '@/lib/downloads'
 import { activePhotoJobCount, photosDirBytes } from '@/lib/photos'
-import { poolStats } from '@/lib/ytdlp-pool'
+import { poolStats, warmPools } from '@/lib/ytdlp-pool'
 import { isInternalHealthAuthorized } from '@/lib/security'
 
 export const dynamic = 'force-dynamic'
@@ -15,6 +15,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: { 'Cache-Control': 'no-store' } })
   }
 
+  try { warmPools() } catch {}
   const disk = diskStats()
   return NextResponse.json({
     ok: true,

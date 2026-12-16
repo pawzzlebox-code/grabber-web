@@ -12,6 +12,39 @@ import crypto from 'crypto'
 
 export type PlatformKey = 'youtube' | 'x' | 'instagram' | 'tiktok' | 'other'
 export type EventKind = 'info' | 'download' | 'direct' | 'photo' | 'error'
+export type PlatformServiceHealth = 'operational' | 'busy' | 'degraded' | 'maintenance'
+
+export function evaluatePlatformHealth(
+  site: PlatformKey,
+  recentOutcomes: Record<PlatformKey, boolean[]> | undefined,
+  todayBySite: Record<PlatformKey, { ok: number; err: number }>,
+  last7dBySite: Record<PlatformKey, { ok: number; err: number }>,
+  maintenance: boolean,
+  dependencyUnhealthy = false,
+): PlatformServiceHealth {
+  if (maintenance) return 'maintenance'
+  if (dependencyUnhealthy) return 'degraded'
+
+  const recent = recentOutcomes?.[site] || []
+  if (recent.length >= 2) {
+    const lastTwoFailed = !recent[recent.length - 1] && !recent[recent.length - 2]
+    if (lastTwoFailed) return 'degraded'
+    if (recent.length >= 4) {
+      const failures = recent.filter((ok) => !ok).length
+      if (failures / recent.length >= 0.55) return 'degraded'
+    }
+    return 'operational'
+  }
+
+  const today = todayBySite[site]
+  const todayTotal = (today?.ok || 0) + (today?.err || 0)
+  const stats = todayTotal > 0 ? today : last7dBySite[site]
+  if (!stats) return 'operational'
+  const total = stats.ok + stats.err
+  if (stats.ok === 0 && stats.err >= 2) return 'degraded'
+  if (total >= 4 && stats.err / total >= 0.55) return 'degraded'
+  return 'operational'
+}
 
 export interface DailyBucket {
   date: string // YYYY-MM-DD (UTC)
@@ -45,6 +78,7 @@ export interface MaintenanceState {
 interface PersistedState {
   days: Record<string, DailyBucket>
   errorReasons: Record<string, number>
+  recentOutcomes: Record<PlatformKey, boolean[]>
   reports: BugReport[]
   maintenance: MaintenanceState
 }
@@ -52,6 +86,7 @@ interface PersistedState {
 const MAX_DAYS_RETAINED = 60
 const MAX_BUG_REPORTS = 200
 const MAX_ERROR_BUCKETS = 30
+const MAX_RECENT_OUTCOMES = 8
 
 function dataFilePath(): string {
   const dir = (process.env.DATA_DIR || path.join(os.tmpdir(), 'grabber-public-data')).trim()
@@ -71,10 +106,21 @@ function emptyBySite(): Record<PlatformKey, { ok: number; err: number }> {
   }
 }
 
+function emptyRecentOutcomes(): Record<PlatformKey, boolean[]> {
+  return {
+    youtube: [],
+    x: [],
+    instagram: [],
+    tiktok: [],
+    other: [],
+  }
+}
+
 function emptyState(): PersistedState {
   return {
     days: {},
     errorReasons: {},
+    recentOutcomes: emptyRecentOutcomes(),
     reports: [],
     maintenance: { enabled: false, message: 'Grabber is briefly down for maintenance. Back in a few minutes.' },
   }
@@ -127,9 +173,19 @@ export class AnalyticsStore {
     try {
       if (!fs.existsSync(this.filePath)) return emptyState()
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'))
+      const rawOutcomes = parsed?.recentOutcomes && typeof parsed.recentOutcomes === 'object'
+        ? parsed.recentOutcomes
+        : {}
+      const recentOutcomes = emptyRecentOutcomes()
+      for (const k of Object.keys(recentOutcomes) as PlatformKey[]) {
+        if (Array.isArray(rawOutcomes[k])) {
+          recentOutcomes[k] = rawOutcomes[k].filter((x: unknown) => typeof x === 'boolean').slice(-MAX_RECENT_OUTCOMES)
+        }
+      }
       return {
         days: parsed?.days && typeof parsed.days === 'object' ? parsed.days : {},
         errorReasons: parsed?.errorReasons && typeof parsed.errorReasons === 'object' ? parsed.errorReasons : {},
+        recentOutcomes,
         reports: Array.isArray(parsed?.reports) ? parsed.reports.slice(0, MAX_BUG_REPORTS) : [],
         maintenance: parsed?.maintenance && typeof parsed.maintenance === 'object'
           ? {
@@ -188,14 +244,24 @@ export class AnalyticsStore {
     const b = this.bucketFor(todayKey(opts?.now))
     const site = classifyPlatform(opts?.url)
     b[kind]++
+    if (!this.state.recentOutcomes[site]) {
+      this.state.recentOutcomes[site] = []
+    }
     if (kind === 'error') {
       b.bySite[site].err++
+      this.state.recentOutcomes[site].push(false)
       const key = normalizeErrorReason(opts?.errorReason)
       this.state.errorReasons[key] = (this.state.errorReasons[key] || 0) + 1
       const entries = Object.entries(this.state.errorReasons).sort((a, b2) => b2[1] - a[1]).slice(0, MAX_ERROR_BUCKETS)
       this.state.errorReasons = Object.fromEntries(entries)
-    } else if (kind === 'download' || kind === 'direct' || kind === 'photo') {
-      b.bySite[site].ok++
+    } else {
+      if (kind === 'download' || kind === 'direct' || kind === 'photo') {
+        b.bySite[site].ok++
+      }
+      this.state.recentOutcomes[site].push(true)
+    }
+    if (this.state.recentOutcomes[site].length > MAX_RECENT_OUTCOMES) {
+      this.state.recentOutcomes[site] = this.state.recentOutcomes[site].slice(-MAX_RECENT_OUTCOMES)
     }
     this.scheduleSave(false)
   }
@@ -300,6 +366,7 @@ export class AnalyticsStore {
       last30d: sumWindow(30),
       allTime: sumWindow(null),
       recentDays,
+      recentOutcomes: this.state.recentOutcomes,
       topErrors,
       openReports: this.state.reports.filter(r => r.status === 'open').length,
       totalReports: this.state.reports.length,

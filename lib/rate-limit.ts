@@ -145,11 +145,11 @@ export function clientIpFrom(req: Pick<NextRequest, 'headers'>): string {
 }
 
 // --- Preconfigured public limiters ---
-const INFO_PER_MIN = parseInt(process.env.RATE_LIMIT_INFO_PER_MIN || '20', 10)
-const DOWNLOAD_PER_10MIN = parseInt(process.env.RATE_LIMIT_DOWNLOAD_PER_10MIN || '15', 10)
+const INFO_PER_MIN = parseInt(process.env.RATE_LIMIT_INFO_PER_MIN || '40', 10)
+const DOWNLOAD_PER_10MIN = parseInt(process.env.RATE_LIMIT_DOWNLOAD_PER_10MIN || '30', 10)
 const CANCEL_PER_MIN = parseInt(process.env.RATE_LIMIT_CANCEL_PER_MIN || '10', 10)
 const STREAM_PER_MIN = parseInt(process.env.RATE_LIMIT_STREAM_PER_MIN || '30', 10)
-const MAX_CONCURRENT_PER_IP = parseInt(process.env.MAX_CONCURRENT_PER_IP || '2', 10)
+const MAX_CONCURRENT_PER_IP = parseInt(process.env.MAX_CONCURRENT_PER_IP || '4', 10)
 
 export const infoLimiter = new SlidingWindowLimiter({ maxRequests: INFO_PER_MIN, windowMs: 60 * 1000 })
 export const downloadLimiter = new SlidingWindowLimiter({ maxRequests: DOWNLOAD_PER_10MIN, windowMs: 10 * 60 * 1000 })

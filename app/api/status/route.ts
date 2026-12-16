@@ -3,34 +3,48 @@
 // raw traffic counts) so the top-left console indicator reflects real status.
 
 import { NextResponse } from 'next/server'
-import { analytics, type PlatformKey } from '@/lib/analytics'
+import { analytics, evaluatePlatformHealth, type PlatformKey } from '@/lib/analytics'
 import { activeDownloadCount, diskStats } from '@/lib/downloads'
 import { activePhotoJobCount } from '@/lib/photos'
-import { poolStats, warmInfoPool } from '@/lib/ytdlp-pool'
+import { poolStats, warmPools } from '@/lib/ytdlp-pool'
 
 export const dynamic = 'force-dynamic'
 
 export type ServiceHealth = 'operational' | 'busy' | 'degraded' | 'maintenance'
 export type OverallHealth = 'online' | 'busy' | 'degraded' | 'maintenance'
 
-function platformHealth(
-  site: PlatformKey,
-  bySite: Record<PlatformKey, { ok: number; err: number }>,
-  maintenance: boolean,
-): ServiceHealth {
-  if (maintenance) return 'maintenance'
-  const stats = bySite[site]
-  if (!stats) return 'operational'
-  const total = stats.ok + stats.err
-  // Only flag degraded once there is enough sample volume to avoid single bad links tripping it
-  if (total >= 4 && stats.err / total >= 0.55) return 'degraded'
-  return 'operational'
+let potReachableCache: { ok: boolean; checkedAt: number } | null = null
+const POT_CHECK_TTL_MS = 30_000
+
+async function isPotSidecarHealthy(): Promise<boolean> {
+  const base = (process.env.BGUTIL_POT_BASE_URL || '').trim()
+  if (!base) return true
+  const now = Date.now()
+  if (potReachableCache && now - potReachableCache.checkedAt < POT_CHECK_TTL_MS) {
+    return potReachableCache.ok
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 1500)
+  try {
+    const res = await fetch(`${base.replace(/\/+$/, '')}/ping`, { signal: ac.signal })
+    // bgutil-pot responds HTTP 200 on /ping (or 404 on unknown route — any HTTP response proves reachability)
+    const ok = res.status < 500
+    potReachableCache = { ok, checkedAt: now }
+    return ok
+  } catch {
+    potReachableCache = { ok: false, checkedAt: now }
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export async function GET() {
-  // Pre-warm Python info workers in the background so the first non-X link never
-  // pays the ~700ms cold Python import penalty.
-  try { warmInfoPool() } catch {}
+  // Pre-warm both Python info and download worker pools in the background so
+  // neither the first preview nor the first server download pays cold spawn latency.
+  try { warmPools() } catch {}
+
+  const [potOk] = await Promise.all([isPotSidecarHealthy()])
   const summary = analytics.summary()
   const maint = summary.maintenance
   const pools = poolStats()
@@ -60,14 +74,16 @@ export async function GET() {
         ? 'busy'
         : 'operational'
 
-  const bySite = summary.today.bySite
+  const todayBySite = summary.today.bySite
+  const last7dBySite = summary.last7d.bySite
+  const recentOutcomes = summary.recentOutcomes
   const services = {
     downloads: downloadsStatus,
     photos: photosStatus,
-    youtube: platformHealth('youtube', bySite, maint.enabled),
-    x: platformHealth('x', bySite, maint.enabled),
-    instagram: platformHealth('instagram', bySite, maint.enabled),
-    tiktok: platformHealth('tiktok', bySite, maint.enabled),
+    youtube: evaluatePlatformHealth('youtube', recentOutcomes, todayBySite, last7dBySite, maint.enabled, !potOk),
+    x: evaluatePlatformHealth('x', recentOutcomes, todayBySite, last7dBySite, maint.enabled),
+    instagram: evaluatePlatformHealth('instagram', recentOutcomes, todayBySite, last7dBySite, maint.enabled),
+    tiktok: evaluatePlatformHealth('tiktok', recentOutcomes, todayBySite, last7dBySite, maint.enabled),
   }
 
   let overall: OverallHealth = 'online'

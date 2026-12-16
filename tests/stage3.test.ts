@@ -142,8 +142,8 @@ test('Stage 3B: Python worker IPv6 /64 rotation, PO token args, and match_filter
 import ast, ipaddress, secrets, os
 src = open(r"${workerPath}", encoding="utf-8").read()
 tree = ast.parse(src)
-wanted = {"pick_source_address", "build_extractor_args", "make_match_filter"}
-ns = {"ipaddress": ipaddress, "secrets": secrets, "os": os}
+wanted = {"pick_source_address", "resolve_pot_base_url", "build_extractor_args", "make_match_filter"}
+ns = {"ipaddress": ipaddress, "secrets": secrets, "os": os, "socket": __import__("socket")}
 for node in tree.body:
     if isinstance(node, ast.FunctionDef) and node.name in wanted:
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<worker>", "exec"), ns)
@@ -161,7 +161,8 @@ assert ns["pick_source_address"]("not-a-cidr") is None
 # PO token extractor_args
 assert ns["build_extractor_args"]("") == {}
 assert ns["build_extractor_args"]("http://bgutil-pot:4416") == {
-    "youtubepot-bgutilhttp": {"base_url": ["http://bgutil-pot:4416"]}
+    "youtubepot-bgutilhttp": {"base_url": ["http://bgutil-pot:4416"]},
+    "youtube": {"player_client": ["default", "mweb"], "fetch_pot": ["auto"]},
 }
 
 # match_filter rejects live streams and long videos
