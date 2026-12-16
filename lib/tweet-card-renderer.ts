@@ -32,6 +32,24 @@ export interface TweetCardBackdrop {
 export const TWEET_CARD_WIDTH = 1080
 export const TWEET_CARD_HEIGHT = 1920
 
+const TWEET_CARD_MIN_BITRATE = 850_000   // 850 kbps floor for crisp card text + video
+const TWEET_CARD_MAX_BITRATE = 2_000_000 // 2.0 Mbps cap (~15-30 MB per 2-min clip)
+const TWEET_CARD_DEFAULT_BITRATE = 1_500_000
+
+/**
+ * Choose a source-matched VBR H.264 target bitrate (bps) for 1080x1920 Tweet Cards.
+ * Most of the 9:16 canvas is static black padding + static tweet chrome (encoded as
+ * zero-cost skip macroblocks), so matching ~1.05x the source video's own bitrate
+ * keeps 1080p text razor-sharp without bloating files 4-5x like QUALITY_HIGH (6 Mbps).
+ */
+export function computeTweetCardBitrate(sourceVideoBitrateBps?: number): number {
+  if (typeof sourceVideoBitrateBps !== 'number' || !Number.isFinite(sourceVideoBitrateBps) || sourceVideoBitrateBps <= 0) {
+    return TWEET_CARD_DEFAULT_BITRATE
+  }
+  const matched = Math.round((sourceVideoBitrateBps * 1.05) / 1000) * 1000
+  return Math.max(TWEET_CARD_MIN_BITRATE, Math.min(TWEET_CARD_MAX_BITRATE, matched))
+}
+
 const FONT_STACK = 'system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif'
 const COLOR_BG = '#000000'
 const COLOR_TEXT = '#e7e9ea'

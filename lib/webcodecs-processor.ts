@@ -22,6 +22,7 @@ import {
 import { parseSrt, splitLongCues, type Subtitle, type SubtitleStyle } from './srt-parser'
 import { isWebCodecsSupported, isWebGpuSupported } from './webcodecs-support'
 import {
+  computeTweetCardBitrate,
   renderTweetCardBackdrop,
   traceRoundedRect,
   type TweetCardBackdrop,
@@ -317,6 +318,22 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
   const srcH = vTrack.displayHeight
   const videoDuration = await vTrack.computeDuration()
 
+  // Probe source frame rate & bitrate upfront (scanning 50 packets is fast) so
+  // progress estimates are accurate and Tweet Card VBR matches the source video
+  // instead of inflating 1 Mbps X videos into 6 Mbps / 90 MB files.
+  let sourceFps = 30
+  let statsBitrate = 0
+  try {
+    const stats = await vTrack.computePacketStats(50)
+    if (stats.averagePacketRate > 0) sourceFps = stats.averagePacketRate
+    if (stats.averageBitrate > 0) statsBitrate = stats.averageBitrate
+  } catch {}
+
+  const fileVideoBitrate = videoDuration > 0.5
+    ? Math.max(0, (videoBlob.size * 8) / videoDuration - (aTrack ? 128_000 : 0))
+    : 0
+  const sourceBitrate = fileVideoBitrate > 100_000 ? fileVideoBitrate : statsBitrate
+
   // Decide whether the frame actually needs compositing. If we're only
   // transcoding the codec (no 9:16 pad, no burned subtitles), we can feed
   // decoded frames STRAIGHT into the encoder via VideoSampleSource and skip
@@ -339,11 +356,19 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
   // produced a fraction of the expected bitrate — a visibly blurry file.
   // Correctness beats speed here: the default applies backpressure instead,
   // so every decoded frame actually lands in the output.
-  const encConfig = {
-    codec: 'avc' as const,
-    bitrate: QUALITY_HIGH,
-    hardwareAcceleration: 'prefer-hardware' as const,
-  }
+  const encConfig = options.tweetCard
+    ? {
+        codec: 'avc' as const,
+        bitrate: computeTweetCardBitrate(sourceBitrate),
+        bitrateMode: 'variable' as const,
+        keyFrameInterval: 5,
+        hardwareAcceleration: 'prefer-hardware' as const,
+      }
+    : {
+        codec: 'avc' as const,
+        bitrate: QUALITY_HIGH,
+        hardwareAcceleration: 'prefer-hardware' as const,
+      }
 
   // Compositing path uses a canvas; passthrough path encodes frames directly.
   let canvasSource: CanvasSource | null = null
@@ -399,14 +424,6 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
     cardBackdrop ? 'Rendering Tweet Card...' : needsCompositing ? 'Processing frames...' : 'Transcoding...',
   )
   const vSink = new VideoSampleSink(vTrack)
-
-  // Use actual source frame rate (not hardcoded 30) so progress is accurate.
-  // computePacketStats scans a prefix of packets for a fast estimate.
-  let sourceFps = 30
-  try {
-    const stats = await vTrack.computePacketStats(50)
-    if (stats.averagePacketRate > 0) sourceFps = stats.averagePacketRate
-  } catch {}
 
   const estimatedTotalFrames = Math.max(1, Math.round(videoDuration * sourceFps))
   let frameIdx = 0

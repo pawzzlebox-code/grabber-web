@@ -8,6 +8,7 @@ import {
   sanitizeTweetAvatarUrl,
 } from '../lib/twitter-fast.ts'
 import {
+  computeTweetCardBitrate,
   formatCompactCount,
   formatRelativeTweetAge,
   wrapMeasuredLines,
@@ -158,6 +159,12 @@ test('tweet-card-renderer formatting helpers match X conventions', () => {
   assert.equal(wrapped[0], 'stop the')
   assert.equal(wrapped.length, 3)
   assert.ok(wrapped[2].endsWith('…'), 'should ellipsize when exceeding maxLines')
+
+  // Source-matched VBR bitrate prevents 6 Mbps / 90 MB bloat on 2-minute Tweet Cards
+  assert.equal(computeTweetCardBitrate(undefined), 1_500_000)
+  assert.equal(computeTweetCardBitrate(400_000), 850_000)
+  assert.equal(computeTweetCardBitrate(1_200_000), 1_260_000)
+  assert.equal(computeTweetCardBitrate(8_000_000), 2_000_000)
 })
 
 test('WebCodecs worker and GrabberApp cleanly wire Tweet Card rendering and blob cleanup', () => {
