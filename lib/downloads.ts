@@ -13,6 +13,7 @@ import {
   cleanTweetBodyText,
   displayHeight,
   extractFxTranslation,
+  isTranslatableLang,
   isTrustedTwitterCdnUrl,
   mergeFxEnrichmentIntoCard,
   parseSyndicationTweetPayload,
@@ -438,12 +439,53 @@ function attachStreamTokens(videos: VideoInfo[]): VideoInfo[] {
   }))
 }
 
+// Bounded map of in-flight / recent FxTwitter enrichment promises keyed by tweetId
+// so uncached FxTwitter + Grok translation (~1.5-2.5s) can finish in the background
+// while `/api/info` returns the video in ~300ms, then serve instantly when the user
+// clicks "Tweet Card (9:16)".
+const fxEnrichInFlight = new Map<string, Promise<any | null>>()
+
+function getOrStartFxEnrich(tweetId: string): Promise<any | null> {
+  const existing = fxEnrichInFlight.get(tweetId)
+  if (existing) return existing
+
+  if (fxEnrichInFlight.size >= 150) {
+    const oldest = fxEnrichInFlight.keys().next().value
+    if (oldest) fxEnrichInFlight.delete(oldest)
+  }
+
+  const p = (async () => {
+    const tw = await fetchFxTwitterTweet(tweetId, 6000)
+    if (!tw) return null
+    // FxTwitter's `/en` endpoint translates the outer tweet, but when an English
+    // outer tweet quotes a foreign-language tweet (e.g. Turkish/Spanish), the
+    // quoted tweet needs its own `/en` lookup for Grok translation.
+    const q = tw.quote
+    if (q && q.id && isTranslatableLang(q.lang) && !q.translation?.text) {
+      const qTw = await fetchFxTwitterTweet(String(q.id), 4500)
+      if (qTw?.translation?.text) {
+        tw.quote = { ...q, translation: qTw.translation }
+      }
+    }
+    return tw
+  })()
+
+  fxEnrichInFlight.set(tweetId, p)
+  p.finally(() => {
+    const t = setTimeout(() => {
+      if (fxEnrichInFlight.get(tweetId) === p) fxEnrichInFlight.delete(tweetId)
+    }, 30_000)
+    t.unref?.()
+  })
+  return p
+}
+
 /**
  * Fetch raw tweet payload from api.fxtwitter.com/i/status/<id>/en.
  * Using `/en` returns exact `retweets` (omitted by syndication) plus X's own
  * Grok English translation on non-English tweets, with zero overhead on English.
  */
-async function fetchFxTwitterTweet(tweetId: string, timeoutMs = 3500): Promise<any | null> {
+async function fetchFxTwitterTweet(tweetId: string, timeoutMs = 5000): Promise<any | null> {
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), timeoutMs)
   try {
@@ -547,6 +589,7 @@ function parseFxTwitterTweet(tw: any, tweetId: string, url: string): VideoInfo[]
             }
           : undefined,
         videoInQuote: videoInQuote || undefined,
+        enriched: true,
       }
     : undefined
 
@@ -646,11 +689,11 @@ function parseFxTwitterTweet(tw: any, tweetId: string, url: string): VideoInfo[]
  * every Tweet Card gets exact repost counts + Grok English translation with
  * minimal latency, plus seamless fallback for EU-withheld / age-gated tweets.
  */
-async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video' | null> {
+async function tryFastTwitterInfo(url: string, cacheKey?: string): Promise<VideoInfo[] | 'no_video' | null> {
   const tweetId = extractTweetId(url)
   if (!tweetId) return null
 
-  const fxPromise = fetchFxTwitterTweet(tweetId, 3500)
+  const fxPromise = getOrStartFxEnrich(tweetId)
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), 2500)
   try {
@@ -666,13 +709,15 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
       return parseFxTwitterTweet(await fxPromise, tweetId, url)
     }
     if (Array.isArray(parsed)) {
-      // Wait briefly for the parallel FxTwitter response so retweets + Grok
-      // English translation are attached without blocking slow outliers.
+      // Wait briefly (500ms) for fast/cached FxTwitter responses so `/api/info`
+      // stays snappy (~300-600ms). If uncached Grok translation takes ~2s, let
+      // it finish in the background and patch `infoCache` in place so clicking
+      // "Tweet Card (9:16)" gets reposts + translation immediately.
       let enrichTimer: ReturnType<typeof setTimeout> | null = null
       const fxTw = await Promise.race([
         fxPromise,
         new Promise<null>((resolve) => {
-          enrichTimer = setTimeout(() => resolve(null), 1200)
+          enrichTimer = setTimeout(() => resolve(null), 500)
         }),
       ])
       if (enrichTimer) clearTimeout(enrichTimer)
@@ -681,6 +726,18 @@ async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video'
           ...v,
           tweetCard: mergeFxEnrichmentIntoCard(v.tweetCard, fxTw),
         }))
+      }
+      if (cacheKey) {
+        fxPromise.then((lateFx) => {
+          if (!lateFx) return
+          const current = infoCache.get(cacheKey)
+          if (!current) return
+          const updated = current.map((v) => ({
+            ...v,
+            tweetCard: mergeFxEnrichmentIntoCard(v.tweetCard, lateFx),
+          }))
+          infoCache.set(cacheKey, updated)
+        }).catch(() => {})
       }
     }
     return parsed
@@ -794,6 +851,29 @@ export function getCachedVideoInfo(url: string): VideoInfo[] | undefined {
   return cached ? attachStreamTokens(cached) : undefined
 }
 
+/**
+ * Await the background FxTwitter enrichment (exact reposts + outer & quoted
+ * Grok English translations) for a cached X video and persist it in `infoCache`.
+ */
+export async function enrichCachedTwitterInfo(url: string): Promise<VideoInfo[] | undefined> {
+  const cacheKey = canonicalizeCacheUrl(url)
+  const cached = infoCache.get(cacheKey)
+  if (!cached) return undefined
+  if (cached.every((v) => !v.tweetCard || v.tweetCard.enriched)) {
+    return attachStreamTokens(cached)
+  }
+  const tweetId = extractTweetId(url)
+  if (!tweetId) return attachStreamTokens(cached)
+  const fxTw = await getOrStartFxEnrich(tweetId)
+  if (!fxTw) return attachStreamTokens(cached)
+  const updated = cached.map((v) => ({
+    ...v,
+    tweetCard: mergeFxEnrichmentIntoCard(v.tweetCard, fxTw),
+  }))
+  infoCache.set(cacheKey, updated)
+  return attachStreamTokens(updated)
+}
+
 function buildVideoInfo(json: any, twitter: boolean, fallbackUrl: string, index?: number): VideoInfo {
   // Prefer the handle (uploader_id) over the display name — it's what users
   // check to confirm they grabbed the right post. @ only prefixes real
@@ -835,7 +915,7 @@ export async function fetchVideoInfo(
 
   const twitter = isTwitterUrl(url)
   if (twitter && attempt === 0 && !overrideProxy) {
-    const fast = await tryFastTwitterInfo(url)
+    const fast = await tryFastTwitterInfo(url, cacheKey)
     if (fast === 'no_video') {
       throw new PhotoFallbackSignal('No video could be found in this tweet.')
     }

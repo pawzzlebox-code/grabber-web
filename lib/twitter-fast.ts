@@ -30,6 +30,8 @@ export interface TweetCardMeta {
   quote?: TweetCardQuoteMeta
   /** True when the video belongs to the quoted tweet rather than the outer tweet. */
   videoInQuote?: boolean
+  /** True once FxTwitter enrichment (retweets + Grok translation) has been applied. */
+  enriched?: boolean
 }
 
 export interface ParsedTwitterFormat {
@@ -94,6 +96,12 @@ export function cleanTweetBodyText(raw: unknown): string {
 }
 
 const NON_TRANSLATABLE_LANGS = new Set(['en', 'und', 'zxx', 'qme', 'qht', 'qst', 'art', 'qam', 'qct'])
+
+export function isTranslatableLang(code: unknown): boolean {
+  if (typeof code !== 'string') return false
+  const clean = code.trim().toLowerCase()
+  return Boolean(clean) && !NON_TRANSLATABLE_LANGS.has(clean)
+}
 
 export function languageDisplayName(code?: unknown, explicitName?: unknown): string | undefined {
   if (typeof explicitName === 'string' && explicitName.trim()) {
@@ -161,6 +169,7 @@ export function mergeFxEnrichmentIntoCard(
     translatedText: tr.translatedText ?? card.translatedText,
     translatedFrom: tr.translatedFrom ?? card.translatedFrom,
     quote,
+    enriched: true,
   }
 }
 

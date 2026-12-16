@@ -1521,14 +1521,20 @@ export default function GrabberApp() {
       }))
       const encStart = performance.now()
       try {
+        const resolvedCard = wantAutoTweetCard && video.tweetCard
+          ? await resolveEnrichedTweetCard(video.url, video.tweetCard, ac.signal)
+          : undefined
+        if (resolvedCard && resolvedCard !== video.tweetCard) {
+          setDownloads(prev => prev.map(d => d.id === id ? { ...d, tweetCard: resolvedCard } : d))
+        }
         await processOnDevice(
           id,
           blob,
           name,
           settings.verticalPad,
           ac.signal,
-          wantAutoTweetCard && video.tweetCard
-            ? { meta: video.tweetCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard }
+          resolvedCard
+            ? { meta: resolvedCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard }
             : undefined,
         )
         if (ac.signal.aborted) return
@@ -1664,6 +1670,36 @@ export default function GrabberApp() {
     delete cancelHandles.current[id]
   }
 
+  // Fetch completed FxTwitter enrichment (repost count + Grok outer/quote
+  // translations) if the initial fast `/api/info` returned before FxTwitter
+  // finished on an uncached tweet.
+  const resolveEnrichedTweetCard = async (
+    tweetUrl: string,
+    current: TweetCardMeta,
+    signal?: AbortSignal,
+  ): Promise<TweetCardMeta> => {
+    if (current.enriched) return current
+    const ac = new AbortController()
+    const onAbort = () => ac.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => ac.abort(), 6500)
+    try {
+      const res = await fetch(`/api/info?url=${encodeURIComponent(tweetUrl)}&enrich=1`, {
+        credentials: 'same-origin',
+        signal: ac.signal,
+      })
+      if (!res.ok) return current
+      const data = await res.json() as { videos?: VideoInfo[] }
+      const enriched = data.videos?.[0]?.tweetCard
+      return enriched || current
+    } catch {
+      return current
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
   // 1-tap on-device 9:16 X Tweet Card render — reuses the cached video blob
   // with zero re-download, and keeps the original video in rawFileCache so
   // the user can switch back at any time.
@@ -1671,14 +1707,17 @@ export default function GrabberApp() {
     if (!dl.tweetCard || !webCodecsSupported) return
     const sourceFile = rawFileCache.current[dl.id] || fileCache.current[dl.id]
     const name = dl.fileName || `${(dl.title || 'video').slice(0, 80)}.mp4`
-    const cardOpts: TweetCardRenderOptions = {
-      meta: dl.tweetCard,
-      showStats: settings.tweetCardStats,
-      translate: settings.translateTweetCard,
-    }
     if (!sourceFile) {
       if (!dl.direct) {
-        prefetchAndProcess(dl.id, name, false, cardOpts)
+        const meta = await resolveEnrichedTweetCard(dl.url, dl.tweetCard)
+        if (meta !== dl.tweetCard) {
+          setDownloads(prev => prev.map(d => d.id === dl.id ? { ...d, tweetCard: meta } : d))
+        }
+        prefetchAndProcess(dl.id, name, false, {
+          meta,
+          showStats: settings.tweetCardStats,
+          translate: settings.translateTweetCard,
+        })
       } else {
         setError('That video is no longer in memory. Download it again.')
       }
@@ -1692,6 +1731,20 @@ export default function GrabberApp() {
     cancelHandles.current[dl.id] = { stop: () => {}, abort: ac }
     const t0 = performance.now()
     try {
+      let meta = dl.tweetCard
+      if (!meta.enriched) {
+        setInstantProgress(prev => ({ ...prev, [dl.id]: { pct: 0, stage: 'Loading tweet stats...' } }))
+        meta = await resolveEnrichedTweetCard(dl.url, meta, ac.signal)
+        if (ac.signal.aborted) return
+        if (meta !== dl.tweetCard) {
+          setDownloads(prev => prev.map(d => d.id === dl.id ? { ...d, tweetCard: meta } : d))
+        }
+      }
+      const cardOpts: TweetCardRenderOptions = {
+        meta,
+        showStats: settings.tweetCardStats,
+        translate: settings.translateTweetCard,
+      }
       await processOnDevice(dl.id, sourceFile, name, false, ac.signal, cardOpts)
       if (ac.signal.aborted) return
       sendClientTelemetry('webcodecs', true, dl.url, 'Tweet Card 9:16 rendered', performance.now() - t0)

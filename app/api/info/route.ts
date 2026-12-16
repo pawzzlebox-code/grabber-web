@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import {
+  enrichCachedTwitterInfo,
   fetchVideoInfo,
   getCachedVideoInfo,
   PhotoFallbackSignal,
@@ -80,8 +81,16 @@ export async function GET(req: NextRequest) {
   }
 
   const startedAt = Date.now()
+  const wantEnrich = req.nextUrl.searchParams.get('enrich') === '1'
   const cached = getCachedVideoInfo(syntaxUrl.url)
   if (cached) {
+    if (wantEnrich) {
+      const enriched = await enrichCachedTwitterInfo(syntaxUrl.url)
+      return NextResponse.json(
+        { videos: enriched || cached },
+        { headers: { ...headers, 'x-cache': 'ENRICH' } },
+      )
+    }
     const topLabel = cached[0]?.formats[0]?.label || 'video'
     analytics.recordEvent('info', {
       url: syntaxUrl.url,
