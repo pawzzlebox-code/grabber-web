@@ -397,6 +397,18 @@ export function sanitizePublicError(raw: unknown): string {
  *   2. Direct loopback requests (Host is localhost/127.0.0.1/[::1]) with NO reverse-proxy
  *      forwarding headers (CF-Connecting-IP, X-Forwarded-For, X-Real-IP, Forwarded).
  */
+function isLoopbackOrDockerBridgeIp(raw: string): boolean {
+  const ip = raw.trim().toLowerCase().replace(/^::ffff:/, '')
+  if (ip === '127.0.0.1' || ip === '::1') return true
+  // Docker default/compose bridge subnet (172.16.0.0/12) when hitting host-bound 127.0.0.1:3000
+  const m = /^172\.(\d+)\.\d+\.\d+$/.exec(ip)
+  if (m) {
+    const second = Number(m[1])
+    if (second >= 16 && second <= 31) return true
+  }
+  return false
+}
+
 export function isInternalHealthAuthorized(req: Pick<NextRequest, 'headers'>): boolean {
   const expectedToken = (process.env.INTERNAL_HEALTH_TOKEN || '').trim()
   const providedToken = (req.headers.get('x-internal-token') || '').trim()
@@ -406,14 +418,23 @@ export function isInternalHealthAuthorized(req: Pick<NextRequest, 'headers'>): b
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true
   }
 
-  // Reject anything that passed through Cloudflare / Nginx / Caddy / any proxy
+  // Reject anything that passed through Cloudflare / Nginx / Caddy / any external proxy
   if (
     req.headers.get('cf-connecting-ip') ||
-    req.headers.get('x-forwarded-for') ||
     req.headers.get('x-real-ip') ||
     req.headers.get('forwarded')
   ) {
     return false
+  }
+
+  // Next.js standalone server populates x-forwarded-for with the socket peer IP
+  // even on direct localhost/Docker-bridge connections. Reject any multi-hop chain
+  // or non-loopback/non-bridge IP.
+  const xff = (req.headers.get('x-forwarded-for') || '').trim()
+  if (xff) {
+    if (xff.includes(',') || !isLoopbackOrDockerBridgeIp(xff)) {
+      return false
+    }
   }
 
   const rawHost = (req.headers.get('host') || '').trim().toLowerCase()

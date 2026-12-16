@@ -228,7 +228,19 @@ test('SEC-07: internal health guard enforces loopback-only or valid token', () =
     assert.equal(isInternalHealthAuthorized(makeReq({ host: '127.0.0.1:3000' })), true)
     assert.equal(isInternalHealthAuthorized(makeReq({ host: '[::1]:3000' })), true)
     assert.equal(
+      isInternalHealthAuthorized(makeReq({ host: '127.0.0.1:3000', 'x-forwarded-for': '::ffff:127.0.0.1' })),
+      true,
+    )
+    assert.equal(
+      isInternalHealthAuthorized(makeReq({ host: '127.0.0.1:3000', 'x-forwarded-for': '::ffff:172.18.0.1' })),
+      true,
+    )
+    assert.equal(
       isInternalHealthAuthorized(makeReq({ host: 'localhost:3000', 'x-forwarded-for': '203.0.113.5' })),
+      false,
+    )
+    assert.equal(
+      isInternalHealthAuthorized(makeReq({ host: '127.0.0.1:3000', 'x-forwarded-for': '127.0.0.1, 203.0.113.5' })),
       false,
     )
     assert.equal(
