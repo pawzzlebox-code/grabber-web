@@ -21,6 +21,12 @@ import {
 } from 'mediabunny'
 import { parseSrt, splitLongCues, type Subtitle, type SubtitleStyle } from './srt-parser'
 import { isWebCodecsSupported, isWebGpuSupported } from './webcodecs-support'
+import {
+  renderTweetCardBackdrop,
+  traceRoundedRect,
+  type TweetCardBackdrop,
+  type TweetCardRenderOptions,
+} from './tweet-card-renderer'
 
 export { isWebCodecsSupported, isWebGpuSupported }
 
@@ -30,6 +36,7 @@ export interface ProcessOptions {
   padTo9x16: boolean
   burnSubtitles: boolean
   srt: string
+  tweetCard?: TweetCardRenderOptions
   onProgress: (pct: number, stage: string) => void
 }
 
@@ -317,7 +324,7 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
   // the shared per-frame cost that caps both iPhone and desktop. mediabunny
   // preserves each sample's display dimensions + rotation, so SAR stays
   // correct (iOS Photos compatible) without the canvas normalizing it.
-  const needsCompositing = options.padTo9x16 || (options.burnSubtitles && subs.length > 0)
+  const needsCompositing = Boolean(options.tweetCard) || options.padTo9x16 || (options.burnSubtitles && subs.length > 0)
 
   // ---------- Write side ----------
   const output = new Output({
@@ -343,9 +350,23 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
   let videoSampleSource: VideoSampleSource | null = null
   let ctx: OffscreenCanvasRenderingContext2D | null = null
   let rect: DrawRect | null = null
+  let cardBackdrop: TweetCardBackdrop | null = null
 
   if (needsCompositing) {
-    rect = computeLetterboxRect(srcW, srcH, options.padTo9x16)
+    if (options.tweetCard) {
+      options.onProgress(2, 'Rendering Tweet Card...')
+      cardBackdrop = await renderTweetCardBackdrop(srcW, srcH, options.tweetCard)
+      rect = {
+        outW: cardBackdrop.outW,
+        outH: cardBackdrop.outH,
+        drawW: cardBackdrop.videoRect.w,
+        drawH: cardBackdrop.videoRect.h,
+        drawX: cardBackdrop.videoRect.x,
+        drawY: cardBackdrop.videoRect.y,
+      }
+    } else {
+      rect = computeLetterboxRect(srcW, srcH, options.padTo9x16)
+    }
     const canvas = new OffscreenCanvas(rect.outW, rect.outH)
     // `alpha: false` + `willReadFrequently: false` keeps the canvas GPU-backed
     // and avoids a GPU→CPU readback on each frame when copying to VideoFrame
@@ -373,7 +394,10 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
   await output.start()
 
   // ---------- Decode loop ----------
-  options.onProgress(5, needsCompositing ? 'Processing frames...' : 'Transcoding...')
+  options.onProgress(
+    5,
+    cardBackdrop ? 'Rendering Tweet Card...' : needsCompositing ? 'Processing frames...' : 'Transcoding...',
+  )
   const vSink = new VideoSampleSink(vTrack)
 
   // Use actual source frame rate (not hardcoded 30) so progress is accurate.
@@ -417,9 +441,11 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
     //     refreshed, wiping the previous caption + its shadow spill).
     //   • bars without subtitles → a single clear is enough (static black bars).
     const hasBars = options.padTo9x16 && (drawX > 0 || drawY > 0 || drawW < outW || drawH < outH)
-    // Paint the bars once. They sit outside the region the video repaints, so
-    // without this the side/top bars would never be filled at all.
-    if (hasBars) {
+    // Paint static backdrop once: either the pre-rendered X Tweet Card or solid
+    // black letterbox bars. Everything outside the video rect stays untouched.
+    if (cardBackdrop) {
+      ctx!.drawImage(cardBackdrop.canvas, 0, 0)
+    } else if (hasBars) {
       ctx!.fillStyle = '#000000'
       ctx!.fillRect(0, 0, outW, outH)
     }
@@ -428,7 +454,7 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
     // each frame. Previously the whole canvas was refilled, which is a
     // full-resolution fill per frame for a band a few hundred pixels tall.
     const captionBandTop = drawY + drawH
-    const clearCaptionBand = hasBars && subsActive && captionBandTop < outH
+    const clearCaptionBand = (Boolean(cardBackdrop) || hasBars) && subsActive && captionBandTop < outH
     // Make sure the font is registered in self.fonts before we start drawing
     // so ctx.font with "Poppins" actually renders in Poppins (not system fallback).
     await fontReady
@@ -465,12 +491,34 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
         // Only the caption strip needs wiping — the video draw below repaints
         // everything it covers, and the other bars never change.
         if (clearCaptionBand) {
-          ctx!.fillStyle = '#000000'
-          ctx!.fillRect(0, captionBandTop, outW, outH - captionBandTop)
+          if (cardBackdrop) {
+            ctx!.drawImage(
+              cardBackdrop.canvas,
+              0,
+              captionBandTop,
+              outW,
+              outH - captionBandTop,
+              0,
+              captionBandTop,
+              outW,
+              outH - captionBandTop,
+            )
+          } else {
+            ctx!.fillStyle = '#000000'
+            ctx!.fillRect(0, captionBandTop, outW, outH - captionBandTop)
+          }
         }
 
-        // Draw source frame at letterbox position.
-        sample.draw(ctx!, drawX, drawY, drawW, drawH)
+        // Draw source frame — clipped to rounded corners for Tweet Cards.
+        if (cardBackdrop) {
+          ctx!.save()
+          traceRoundedRect(ctx!, drawX, drawY, drawW, drawH, cardBackdrop.videoRect.radius)
+          ctx!.clip()
+          sample.draw(ctx!, drawX, drawY, drawW, drawH)
+          ctx!.restore()
+        } else {
+          sample.draw(ctx!, drawX, drawY, drawW, drawH)
+        }
 
         // Blit the pre-rendered caption (cheap) instead of re-laying out text
         // and re-running a shadow blur on every frame.
@@ -484,7 +532,7 @@ export async function processVideo(videoBlob: Blob, options: ProcessOptions): Pr
         if (frameIdx % 60 === 0) {
           const pct = Math.min(94, Math.round((frameIdx / estimatedTotalFrames) * 94))
           const fps = frameIdx / ((performance.now() - t0) / 1000)
-          options.onProgress(pct, `Processing ${fps.toFixed(0)} fps`)
+          options.onProgress(pct, cardBackdrop ? `Tweet Card ${fps.toFixed(0)} fps` : `Processing ${fps.toFixed(0)} fps`)
         }
       }
     } finally {

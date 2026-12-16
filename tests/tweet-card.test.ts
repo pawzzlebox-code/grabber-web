@@ -1,0 +1,176 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  parseSyndicationTweetPayload,
+  sanitizeTweetAvatarUrl,
+} from '../lib/twitter-fast.ts'
+import {
+  formatCompactCount,
+  formatRelativeTweetAge,
+  wrapMeasuredLines,
+} from '../lib/tweet-card-renderer.ts'
+
+const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+test('sanitizeTweetAvatarUrl accepts trusted pbs.twimg.com avatars and upgrades _normal to _200x200', () => {
+  assert.equal(
+    sanitizeTweetAvatarUrl('https://pbs.twimg.com/profile_images/12345/avatar_normal.jpg'),
+    'https://pbs.twimg.com/profile_images/12345/avatar_200x200.jpg',
+  )
+  assert.equal(
+    sanitizeTweetAvatarUrl('https://pbs.twimg.com/profile_images/12345/avatar_bigger.png'),
+    'https://pbs.twimg.com/profile_images/12345/avatar_200x200.png',
+  )
+  assert.equal(sanitizeTweetAvatarUrl('https://evil.example.com/avatar_normal.jpg'), undefined)
+  assert.equal(sanitizeTweetAvatarUrl('http://127.0.0.1/avatar.jpg'), undefined)
+  assert.equal(sanitizeTweetAvatarUrl(''), undefined)
+})
+
+test('parseSyndicationTweetPayload populates tweetCard metadata for outer video + quoted tweet', () => {
+  const payload = {
+    text: 'stop the count https://t.co/abc123',
+    created_at: '2026-12-16T05:00:00.000Z',
+    favorite_count: 3342,
+    conversation_count: 53,
+    retweet_count: 259,
+    user: {
+      name: 'tenso',
+      screen_name: 'distributedkv',
+      profile_image_url_https: 'https://pbs.twimg.com/profile_images/111/tenso_normal.jpg',
+      is_blue_verified: true,
+    },
+    mediaDetails: [
+      {
+        type: 'video',
+        media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/999/pu/img/thumb.jpg',
+        video_info: {
+          duration_millis: 12000,
+          variants: [
+            {
+              content_type: 'video/mp4',
+              bitrate: 2176000,
+              url: 'https://video.twimg.com/ext_tw_video/999/pu/vid/avc1/1280x720/clip.mp4',
+            },
+          ],
+        },
+      },
+    ],
+    quoted_tweet: {
+      text: 'BREAKING: Major announcement today https://t.co/quoted1',
+      created_at: '2026-12-16T04:00:00.000Z',
+      user: {
+        name: 'Polymarket',
+        screen_name: 'Polymarket',
+        profile_image_url_https: 'https://pbs.twimg.com/profile_images/222/poly_normal.png',
+        verified_type: 'Business',
+      },
+    },
+  }
+
+  const parsed = parseSyndicationTweetPayload(payload, '2001234567890', 'https://x.com/distributedkv/status/2001234567890')
+  assert.ok(Array.isArray(parsed) && parsed.length === 1, 'should parse outer video payload')
+  const card = parsed[0].tweetCard
+  assert.ok(card, 'should populate tweetCard metadata')
+  assert.equal(card.authorName, 'tenso')
+  assert.equal(card.authorHandle, '@distributedkv')
+  assert.equal(card.avatarUrl, 'https://pbs.twimg.com/profile_images/111/tenso_200x200.jpg')
+  assert.equal(card.verifiedType, 'blue')
+  assert.equal(card.text, 'stop the count')
+  assert.equal(card.replies, 53)
+  assert.equal(card.retweets, 259)
+  assert.equal(card.likes, 3342)
+  assert.equal(card.videoInQuote, undefined)
+  assert.ok(card.quote, 'should include quoted tweet card metadata')
+  assert.equal(card.quote.authorName, 'Polymarket')
+  assert.equal(card.quote.authorHandle, '@Polymarket')
+  assert.equal(card.quote.verifiedType, 'gold')
+  assert.equal(card.quote.text, 'BREAKING: Major announcement today')
+})
+
+test('parseSyndicationTweetPayload marks videoInQuote when video belongs to quoted_tweet', () => {
+  const payload = {
+    text: 'look at this clip',
+    created_at: '2026-12-16T06:00:00.000Z',
+    favorite_count: 120,
+    user: {
+      name: 'Commenter',
+      screen_name: 'commenter',
+      profile_image_url_https: 'https://pbs.twimg.com/profile_images/333/c_normal.jpg',
+    },
+    quoted_tweet: {
+      text: 'original clip here https://t.co/xyz',
+      created_at: '2026-12-16T01:00:00.000Z',
+      user: {
+        name: 'Creator',
+        screen_name: 'creator',
+        profile_image_url_https: 'https://pbs.twimg.com/profile_images/444/cr_normal.jpg',
+        is_blue_verified: true,
+      },
+      mediaDetails: [
+        {
+          type: 'video',
+          media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/888/pu/img/thumb.jpg',
+          video_info: {
+            duration_millis: 8000,
+            variants: [
+              {
+                content_type: 'video/mp4',
+                bitrate: 832000,
+                url: 'https://video.twimg.com/ext_tw_video/888/pu/vid/avc1/640x360/clip.mp4',
+              },
+            ],
+          },
+        },
+      ],
+    },
+  }
+
+  const parsed = parseSyndicationTweetPayload(payload, '2009999999999', 'https://x.com/commenter/status/2009999999999')
+  assert.ok(Array.isArray(parsed) && parsed.length === 1)
+  const card = parsed[0].tweetCard
+  assert.ok(card)
+  assert.equal(card.videoInQuote, true)
+  assert.equal(card.authorHandle, '@commenter')
+  assert.equal(card.quote?.authorHandle, '@creator')
+  assert.equal(card.quote?.text, 'original clip here')
+})
+
+test('tweet-card-renderer formatting helpers match X conventions', () => {
+  assert.equal(formatCompactCount(0), '')
+  assert.equal(formatCompactCount(53), '53')
+  assert.equal(formatCompactCount(259), '259')
+  assert.equal(formatCompactCount(3340), '3.3K')
+  assert.equal(formatCompactCount(12_400), '12K')
+  assert.equal(formatCompactCount(1_540_000), '1.5M')
+
+  const now = Date.parse('2026-12-16T20:00:00.000Z')
+  assert.equal(formatRelativeTweetAge('2026-12-16T19:59:15.000Z', now), '45s')
+  assert.equal(formatRelativeTweetAge('2026-12-16T19:40:00.000Z', now), '20m')
+  assert.equal(formatRelativeTweetAge('2026-12-16T05:00:00.000Z', now), '15h')
+  assert.equal(formatRelativeTweetAge('2026-12-14T20:00:00.000Z', now), '2d')
+  assert.equal(formatRelativeTweetAge('2026-11-05T12:00:00.000Z', now), 'Nov 5')
+
+  const monoMeasure = (s: string) => s.length * 10
+  const wrapped = wrapMeasuredLines('stop the count\nsecond line is much longer than ten chars', 120, monoMeasure, 3)
+  assert.equal(wrapped[0], 'stop the')
+  assert.equal(wrapped.length, 3)
+  assert.ok(wrapped[2].endsWith('…'), 'should ellipsize when exceeding maxLines')
+})
+
+test('WebCodecs worker and GrabberApp cleanly wire Tweet Card rendering and blob cleanup', () => {
+  const processorSrc = fs.readFileSync(path.join(WEB_ROOT, 'lib/webcodecs-processor.ts'), 'utf8')
+  assert.match(processorSrc, /renderTweetCardBackdrop/)
+  assert.match(processorSrc, /traceRoundedRect/)
+  assert.match(processorSrc, /tweetCard\?: TweetCardRenderOptions/)
+
+  const appSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf8')
+  assert.match(appSrc, /autoTweetCard:\s*false/)
+  assert.match(appSrc, /tweetCardStats:\s*true/)
+  assert.match(appSrc, /handleRenderTweetCard/)
+  assert.match(appSrc, /handleRestoreOriginal/)
+  assert.match(appSrc, /rawFileCache\.current = \{\}/)
+  assert.match(appSrc, /delete rawFileCache\.current\[id\]/)
+})

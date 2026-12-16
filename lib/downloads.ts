@@ -14,6 +14,9 @@ import {
   isTrustedTwitterCdnUrl,
   parseSyndicationTweetPayload,
   parseVariantDimensions,
+  sanitizeTweetAvatarUrl,
+  type TweetCardMeta,
+  type TweetVerifiedType,
 } from './twitter-fast'
 
 // Upstream failures that indicate our direct/IPv6 egress was rate-limited or
@@ -60,6 +63,8 @@ export interface VideoInfo {
   // Author + publish date for the metadata row (e.g. "@AbsoluteBruno · Mar 12").
   uploader?: string
   uploadDate?: string // yt-dlp upload_date, YYYYMMDD
+  // Rich X/Twitter tweet metadata for 1-tap 9:16 Tweet Card video rendering.
+  tweetCard?: TweetCardMeta
 }
 
 export interface DownloadJob {
@@ -486,6 +491,47 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
       uploadDate = new Date(targetTweet.created_timestamp * 1000).toISOString().slice(0, 10).replace(/-/g, '')
     }
 
+    const parseFxVerified = (author: any): TweetVerifiedType | undefined => {
+      const t = typeof author?.verification?.type === 'string' ? author.verification.type.toLowerCase() : ''
+      if (t === 'business') return 'gold'
+      if (t === 'government') return 'gray'
+      if (author?.verification?.verified) return 'blue'
+      return undefined
+    }
+    const cleanFxText = (raw: unknown): string =>
+      typeof raw === 'string'
+        ? raw.replace(/(?:\s*https:\/\/t\.co\/\w+)+\s*$/g, '').trim()
+        : ''
+    const videoInQuote = targetTweet !== tw
+    const fxCard: TweetCardMeta | undefined = tw.author
+      ? {
+          authorName: String(tw.author.name || tw.author.screen_name || 'X User').slice(0, 80),
+          authorHandle: tw.author.screen_name ? `@${String(tw.author.screen_name).replace(/^@/, '')}`.slice(0, 50) : '',
+          avatarUrl: sanitizeTweetAvatarUrl(tw.author.avatar_url),
+          verifiedType: parseFxVerified(tw.author),
+          createdAt: typeof tw.created_timestamp === 'number' && tw.created_timestamp > 0
+            ? new Date(tw.created_timestamp * 1000).toISOString()
+            : (typeof tw.created_at === 'string' ? tw.created_at : undefined),
+          text: cleanFxText(tw.text).slice(0, 600),
+          replies: typeof tw.replies === 'number' && tw.replies >= 0 ? tw.replies : undefined,
+          retweets: typeof tw.retweets === 'number' && tw.retweets >= 0 ? tw.retweets : undefined,
+          likes: typeof tw.likes === 'number' && tw.likes >= 0 ? tw.likes : undefined,
+          quote: tw.quote?.author
+            ? {
+                authorName: String(tw.quote.author.name || tw.quote.author.screen_name || 'X User').slice(0, 80),
+                authorHandle: tw.quote.author.screen_name ? `@${String(tw.quote.author.screen_name).replace(/^@/, '')}`.slice(0, 50) : '',
+                avatarUrl: sanitizeTweetAvatarUrl(tw.quote.author.avatar_url),
+                verifiedType: parseFxVerified(tw.quote.author),
+                createdAt: typeof tw.quote.created_timestamp === 'number' && tw.quote.created_timestamp > 0
+                  ? new Date(tw.quote.created_timestamp * 1000).toISOString()
+                  : (typeof tw.quote.created_at === 'string' ? tw.quote.created_at : undefined),
+                text: cleanFxText(tw.quote.text).slice(0, 600),
+              }
+            : undefined,
+          videoInQuote: videoInQuote || undefined,
+        }
+      : undefined
+
     const videos: VideoInfo[] = []
     for (let i = 0; i < videoMedia.length; i++) {
       const m = videoMedia[i]
@@ -569,6 +615,7 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
         playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
         uploader,
         uploadDate,
+        tweetCard: fxCard,
       })
     }
 

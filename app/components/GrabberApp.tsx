@@ -3,11 +3,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   ClipboardPaste, Download, Loader, AlertCircle,
-  X, Settings, RefreshCw, Bug, Share, Clock, Smartphone, Sliders, Sparkles, Activity
+  X, Settings, RefreshCw, Bug, Share, Clock, Smartphone, Sliders, Sparkles, Activity,
+  RectangleVertical, RotateCcw
 } from 'lucide-react'
 import { isWebCodecsSupported } from '@/lib/webcodecs-support'
 import { isIosPhotosCompatibleMp4 } from '@/lib/ios-mp4-check'
 import { runWorker } from '@/lib/webcodecs-client'
+import type { TweetCardMeta } from '@/lib/twitter-fast'
+import type { TweetCardRenderOptions } from '@/lib/tweet-card-renderer'
 import UploadPanel from './UploadPanel'
 import PhotoCard, { type PhotoCardJob, type PhotoFile, type PhotoItem } from './PhotoCard'
 import TurnstileGate from './TurnstileGate'
@@ -40,6 +43,7 @@ interface VideoInfo {
   playlistIndex?: number
   uploader?: string
   uploadDate?: string // YYYYMMDD
+  tweetCard?: TweetCardMeta
 }
 
 interface DownloadJob {
@@ -67,12 +71,16 @@ interface DownloadJob {
   // the server. The server's download and that transfer show as one 0–100%
   // run when nothing happens between them; 0 keeps them as separate steps.
   xferShare?: number
+  // X/Twitter card metadata for 1-tap 9:16 Tweet Card rendering.
+  tweetCard?: TweetCardMeta
+  // True when fileCache currently holds the rendered 9:16 Tweet Card MP4.
+  tweetCardActive?: boolean
 }
 
 // Persist public user preferences in localStorage.
 // autoDetect defaults to false so first-time visitors are never hit with an
 // unsolicited clipboard permission prompt (BUG-15).
-const defaultSettings = { autoDetect: false, autoBest: true, verticalPad: false }
+const defaultSettings = { autoDetect: false, autoBest: true, verticalPad: false, autoTweetCard: false, tweetCardStats: true }
 
 // Above this size we never buffer the file into a JS Blob (for navigator.share
 // / WebCodecs). Holding a few hundred MB in a tab OOM-crashes the renderer —
@@ -91,6 +99,8 @@ function loadSettings() {
       autoDetect: typeof saved.autoDetect === 'boolean' ? saved.autoDetect : defaultSettings.autoDetect,
       autoBest: typeof saved.autoBest === 'boolean' ? saved.autoBest : defaultSettings.autoBest,
       verticalPad: typeof saved.verticalPad === 'boolean' ? saved.verticalPad : defaultSettings.verticalPad,
+      autoTweetCard: typeof saved.autoTweetCard === 'boolean' ? saved.autoTweetCard : defaultSettings.autoTweetCard,
+      tweetCardStats: typeof saved.tweetCardStats === 'boolean' ? saved.tweetCardStats : defaultSettings.tweetCardStats,
     }
   } catch { return defaultSettings }
 }
@@ -695,6 +705,9 @@ export default function GrabberApp() {
   // ETA for that same transfer, e.g. "2:41"
   const [saveEta, setSaveEta] = useState<Record<string, string>>({})
   const fileCache = useRef<Record<string, File>>({})
+  // Preserves the original source MP4 for X jobs when the user renders a 9:16
+  // Tweet Card so they can switch back to the raw video with zero re-download.
+  const rawFileCache = useRef<Record<string, File>>({})
   // iOS Safari leaks navigator.share state across calls — once a share throws
   // InvalidStateError the state is stuck until the tab reloads. Track whether
   // a share is currently in flight so repeat taps don't pile on, and detect
@@ -1339,6 +1352,7 @@ export default function GrabberApp() {
         formatLabel,
         xferShare,
         startedAt: Date.now(),
+        tweetCard: video.tweetCard,
       }
 
       setDownloads(prev => [job, ...prev])
@@ -1383,14 +1397,22 @@ export default function GrabberApp() {
               const h = new URL(video.url).hostname.replace(/^www\./, '')
               isTwitter = ios && (h === 'twitter.com' || h === 'x.com' || h === 't.co')
             } catch {}
-            const needsWebCodecs = settings.verticalPad || needsCodecTranscode || isTwitter
+            const wantAutoTweetCard = Boolean(settings.autoTweetCard && video.tweetCard && webCodecsSupported)
+            const needsWebCodecs = wantAutoTweetCard || settings.verticalPad || needsCodecTranscode || isTwitter
             const runOnDevice = webCodecsSupported && needsWebCodecs
             const fileBytes = state.fileSize || 0
             const tooBigForMemory = fileBytes > MAX_INMEMORY_BYTES
 
             if (runOnDevice && !tooBigForMemory) {
               setDownloads(prev => prev.map(d => d.id === data.id ? { ...d, xferShare: 0 } : d))
-              prefetchAndProcess(data.id, state.fileName, settings.verticalPad)
+              prefetchAndProcess(
+                data.id,
+                state.fileName,
+                settings.verticalPad,
+                wantAutoTweetCard && video.tweetCard
+                  ? { meta: video.tweetCard, showStats: settings.tweetCardStats }
+                  : undefined,
+              )
             } else if (!tooBigForMemory && canMobileShareFiles()) {
               prefetchFile(data.id, state.fileName)
             } else {
@@ -1444,6 +1466,7 @@ export default function GrabberApp() {
       formatLabel,
       direct: true,
       startedAt: Date.now(),
+      tweetCard: video.tweetCard,
     }
     setDownloads(prev => [job, ...prev])
 
@@ -1476,22 +1499,45 @@ export default function GrabberApp() {
     // Conservative iOS Photos bypass: evaluate BEFORE marking status='done' so
     // the card never flashes premature "Ready" / "Save file" (404 window) while
     // `isIosPhotosCompatibleMp4` or WebCodecs `processOnDevice` is still running.
+    const wantAutoTweetCard = Boolean(settings.autoTweetCard && video.tweetCard && canProcess)
     const needsProcess = canProcess && (
+      wantAutoTweetCard ||
       settings.verticalPad ||
       (isIOS() && !(await isIosPhotosCompatibleMp4(blob)))
     )
     if (ac.signal.aborted) return
 
     if (needsProcess) {
-      setInstantProgress(prev => ({ ...prev, [id]: { pct: 0, stage: 'Starting device encoder...' } }))
+      if (video.tweetCard) {
+        rawFileCache.current[id] = new File([blob], name, { type: 'video/mp4' })
+      }
+      setInstantProgress(prev => ({
+        ...prev,
+        [id]: { pct: 0, stage: wantAutoTweetCard ? 'Rendering Tweet Card...' : 'Starting device encoder...' },
+      }))
       setDownloads(prev => prev.map(d => d.id !== id ? d : {
         ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
       }))
       const encStart = performance.now()
       try {
-        await processOnDevice(id, blob, name, settings.verticalPad, ac.signal)
+        await processOnDevice(
+          id,
+          blob,
+          name,
+          settings.verticalPad,
+          ac.signal,
+          wantAutoTweetCard && video.tweetCard
+            ? { meta: video.tweetCard, showStats: settings.tweetCardStats }
+            : undefined,
+        )
         if (ac.signal.aborted) return
-        sendClientTelemetry('webcodecs', true, video.url, `${formatLabel} · ${sizeMb}MiB (${avgSpeed}) · re-encoded`, performance.now() - encStart)
+        sendClientTelemetry(
+          'webcodecs',
+          true,
+          video.url,
+          `${formatLabel} · ${sizeMb}MiB (${avgSpeed}) · ${wantAutoTweetCard ? 'tweet card 9:16' : 're-encoded'}`,
+          performance.now() - encStart,
+        )
         haptic([15, 40, 15])
         maybeShowIosInstallTip()
         return
@@ -1584,12 +1630,22 @@ export default function GrabberApp() {
   }
 
   // Run the WebCodecs worker on a file already in memory, then cache the result.
-  const processOnDevice = async (id: string, rawBlob: Blob, name: string, padTo9x16: boolean, signal?: AbortSignal) => {
-    setInstantProgress(prev => ({ ...prev, [id]: { pct: 0, stage: 'Starting device encoder...' } }))
+  const processOnDevice = async (
+    id: string,
+    rawBlob: Blob,
+    name: string,
+    padTo9x16: boolean,
+    signal?: AbortSignal,
+    tweetCard?: TweetCardRenderOptions,
+  ) => {
+    setInstantProgress(prev => ({
+      ...prev,
+      [id]: { pct: 0, stage: tweetCard ? 'Rendering Tweet Card...' : 'Starting device encoder...' },
+    }))
 
     const handle = runWorker(
       rawBlob,
-      { padTo9x16, burnSubtitles: false, srt: '' },
+      { padTo9x16: tweetCard ? false : padTo9x16, burnSubtitles: false, srt: '', tweetCard },
       (pct, stage) => {
         setInstantProgress(prev => ({ ...prev, [id]: { pct, stage } }))
       },
@@ -1599,15 +1655,70 @@ export default function GrabberApp() {
     const processed = await handle.promise
     if (signal?.aborted) return
 
-    const outName = name.replace(/\.[^.]+$/, '') + '_processed.mp4'
+    const outName = name.replace(/\.[^.]+$/, '') + (tweetCard ? '_tweetcard.mp4' : '_processed.mp4')
     fileCache.current[id] = new File([processed], outName, { type: 'video/mp4' })
     setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
     setFileReady(prev => ({ ...prev, [id]: true }))
+    setDownloads(prev => prev.map(d => d.id === id ? { ...d, tweetCardActive: Boolean(tweetCard) } : d))
     delete cancelHandles.current[id]
   }
 
+  // 1-tap on-device 9:16 X Tweet Card render — reuses the cached video blob
+  // with zero re-download, and keeps the original video in rawFileCache so
+  // the user can switch back at any time.
+  const handleRenderTweetCard = async (dl: DownloadJob) => {
+    if (!dl.tweetCard || !webCodecsSupported) return
+    const sourceFile = rawFileCache.current[dl.id] || fileCache.current[dl.id]
+    const name = dl.fileName || `${(dl.title || 'video').slice(0, 80)}.mp4`
+    const cardOpts: TweetCardRenderOptions = {
+      meta: dl.tweetCard,
+      showStats: settings.tweetCardStats,
+    }
+    if (!sourceFile) {
+      if (!dl.direct) {
+        prefetchAndProcess(dl.id, name, false, cardOpts)
+      } else {
+        setError('That video is no longer in memory. Download it again.')
+      }
+      return
+    }
+
+    if (!rawFileCache.current[dl.id]) {
+      rawFileCache.current[dl.id] = sourceFile
+    }
+    const ac = new AbortController()
+    cancelHandles.current[dl.id] = { stop: () => {}, abort: ac }
+    const t0 = performance.now()
+    try {
+      await processOnDevice(dl.id, sourceFile, name, false, ac.signal, cardOpts)
+      if (ac.signal.aborted) return
+      sendClientTelemetry('webcodecs', true, dl.url, 'Tweet Card 9:16 rendered', performance.now() - t0)
+      haptic([15, 40, 15])
+    } catch (err: any) {
+      if (ac.signal.aborted || err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
+      setInstantProgress(prev => { const n = { ...prev }; delete n[dl.id]; return n })
+      delete cancelHandles.current[dl.id]
+      sendClientTelemetry('webcodecs', false, dl.url, `Tweet Card failed: ${err?.message || err}`, performance.now() - t0)
+      setError(`Could not render Tweet Card: ${err?.message || 'encoder error'}`)
+    }
+  }
+
+  const handleRestoreOriginal = (dl: DownloadJob) => {
+    const raw = rawFileCache.current[dl.id]
+    if (!raw) return
+    fileCache.current[dl.id] = raw
+    setFileReady(prev => ({ ...prev, [dl.id]: true }))
+    setDownloads(prev => prev.map(d => d.id === dl.id ? { ...d, tweetCardActive: false } : d))
+    haptic(10)
+  }
+
   // Fetch raw video from server, then process locally via WebCodecs worker.
-  const prefetchAndProcess = async (id: string, fileName: string, padTo9x16: boolean) => {
+  const prefetchAndProcess = async (
+    id: string,
+    fileName: string,
+    padTo9x16: boolean,
+    tweetCard?: TweetCardRenderOptions,
+  ) => {
     const fileUrl = `/api/file/${id}`
     const name = fileName || 'video.mp4'
 
@@ -1655,7 +1766,7 @@ export default function GrabberApp() {
         return
       }
 
-      if (!padTo9x16 && isIOS() && await isIosPhotosCompatibleMp4(rawBlob)) {
+      if (!padTo9x16 && !tweetCard && isIOS() && await isIosPhotosCompatibleMp4(rawBlob)) {
         if (ac.signal.aborted) return
         fileCache.current[id] = new File([rawBlob], name, { type: 'video/mp4' })
         setFileReady(prev => ({ ...prev, [id]: true }))
@@ -1664,7 +1775,10 @@ export default function GrabberApp() {
       }
       if (ac.signal.aborted) return
 
-      await processOnDevice(id, rawBlob, name, padTo9x16, ac.signal)
+      if (tweetCard) {
+        rawFileCache.current[id] = new File([rawBlob], name, { type: 'video/mp4' })
+      }
+      await processOnDevice(id, rawBlob, name, padTo9x16, ac.signal, tweetCard)
     } catch (err: any) {
       if (err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
       setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
@@ -1804,6 +1918,7 @@ export default function GrabberApp() {
     setInstantProgress({})
     setFileReady({})
     fileCache.current = {}
+    rawFileCache.current = {}
     autoTriggered.current = false
 
     // Try to read clipboard and auto-paste
@@ -1832,6 +1947,7 @@ export default function GrabberApp() {
       delete cancelHandles.current[id]
     }
     delete fileCache.current[id]
+    delete rawFileCache.current[id]
     setFileReady(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
     setSaveProgress(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
     setSaveSpeed(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
@@ -1862,6 +1978,7 @@ export default function GrabberApp() {
     setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
     setFileReady(prev => { const n = { ...prev }; delete n[id]; return n })
     delete fileCache.current[id]
+    delete rawFileCache.current[id]
 
     // 4. Update the download card — mark cancelled
     setDownloads(prev => prev.map(d => d.id === id ? {
@@ -1894,6 +2011,7 @@ export default function GrabberApp() {
     if (terminalIds.length > 0) {
       for (const id of terminalIds) {
         delete fileCache.current[id]
+        delete rawFileCache.current[id]
         delete cancelHandles.current[id]
       }
       const drop = new Set(terminalIds)
@@ -1999,6 +2117,28 @@ export default function GrabberApp() {
             </div>
             <label className="relative inline-flex cursor-pointer">
               <input type="checkbox" checked={settings.verticalPad} onChange={(e) => setSettings(s => ({ ...s, verticalPad: e.target.checked }))} className="sr-only peer" />
+              <div className="cb-box" />
+            </label>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-sm font-medium text-text-primary">Auto Tweet Card (9:16)</p>
+              <p className="text-xs text-text-muted">Automatically wraps X videos inside a dark Tweet Card on a 9:16 canvas</p>
+            </div>
+            <label className="relative inline-flex cursor-pointer">
+              <input type="checkbox" checked={settings.autoTweetCard} onChange={(e) => setSettings(s => ({ ...s, autoTweetCard: e.target.checked }))} className="sr-only peer" />
+              <div className="cb-box" />
+            </label>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-sm font-medium text-text-primary">Show tweet stats on card</p>
+              <p className="text-xs text-text-muted">Shows replies, retweets &amp; likes below the video on 9:16 Tweet Cards</p>
+            </div>
+            <label className="relative inline-flex cursor-pointer">
+              <input type="checkbox" checked={settings.tweetCardStats} onChange={(e) => setSettings(s => ({ ...s, tweetCardStats: e.target.checked }))} className="sr-only peer" />
               <div className="cb-box" />
             </label>
           </div>
@@ -2365,10 +2505,14 @@ export default function GrabberApp() {
                 dl.status === 'error' ? { mode: 'error', pct: 0, chip: 'Signal lost' }
                 : dl.status === 'downloading' ? { mode: 'download', pct: dlPct, chip: dlPct > 0 ? scanPct(dlPct) : 'Starting…' }
                 : active ? { mode: 'convert', pct: dl.percent, chip: scanChip(dl.status === 'subtitling' ? 'Subs' : 'Encode', dl.percent) }
-                : device ? { mode: 'convert', pct: device.pct, chip: scanChip('Device', device.pct) }
+                : device ? {
+                  mode: 'convert',
+                  pct: device.pct,
+                  chip: scanChip(/tweet card/i.test(device.stage) ? 'Card' : 'Device', device.pct),
+                }
                 : mergedPull ? { mode: 'download', pct: dlPct, chip: scanPct(dlPct) }
                 : prep !== undefined ? { mode: 'prepare', pct: prep, chip: scanChip('→ Phone', prep) }
-                : { mode: 'ready', pct: 100, chip: 'Ready' }
+                : { mode: 'ready', pct: 100, chip: dl.tweetCardActive ? 'Card Ready' : 'Ready' }
               return (
               <div
                 key={dl.id}
@@ -2421,7 +2565,7 @@ export default function GrabberApp() {
                         device until the user taps Share / Save file. */}
                     {dl.status === 'done' && !busy ? (
                       <p className="text-xs text-text-secondary mt-1">
-                        Downloaded · {dl.formatLabel}{dl.totalSize ? ` · ${dl.totalSize}` : ''}
+                        Downloaded · {dl.formatLabel}{dl.totalSize ? ` · ${dl.totalSize}` : ''}{dl.tweetCardActive ? ' · Tweet Card 9:16' : ''}
                       </p>
                     ) : (
                       <p className="text-xs text-text-muted mt-1">{dl.formatLabel}</p>
@@ -2486,7 +2630,7 @@ export default function GrabberApp() {
                 {/* Buttons only once nothing is in flight — while processing or
                     preparing, the banner and status line show the progress. */}
                 {dl.status === 'done' && !device && prep === undefined && (
-                  <div className="mt-3">
+                  <div className="mt-3 space-y-2">
                         {dl.directOnly ? (
                           // File too big for in-memory share — direct download to Files only.
                           <div className="space-y-2">
@@ -2534,6 +2678,32 @@ export default function GrabberApp() {
                           >
                             Save file
                           </button>
+                        )}
+                        {dl.tweetCard && webCodecsSupported && !dl.directOnly && (fileReady[dl.id] || !dl.direct) && (
+                          dl.tweetCardActive ? (
+                            <div className="flex items-center justify-between gap-2 px-1 pt-0.5 text-[11px] text-text-secondary">
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-accent">
+                                <RectangleVertical size={12} /> 9:16 Tweet Card ready
+                              </span>
+                              {rawFileCache.current[dl.id] && (
+                                <button
+                                  onClick={() => handleRestoreOriginal(dl)}
+                                  className="inline-flex items-center gap-1 text-text-muted hover:text-text-primary font-bold uppercase tracking-wider text-[10px] transition-colors"
+                                >
+                                  <RotateCcw size={11} /> Original video
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => handleRenderTweetCard(dl)}
+                              className="w-full h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                              title="Render this X video inside a 9:16 dark Tweet Card"
+                            >
+                              <RectangleVertical size={14} />
+                              <span>Tweet Card (9:16)</span>
+                            </button>
+                          )
                         )}
                   </div>
                 )}

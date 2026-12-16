@@ -2,6 +2,32 @@
 // Extracted so both `lib/downloads.ts` and `node --test` execute the exact same
 // quote-tweet, vertical minor-dimension, and animated_gif formatting logic.
 
+export type TweetVerifiedType = 'blue' | 'gold' | 'gray'
+
+export interface TweetCardQuoteMeta {
+  authorName: string
+  authorHandle: string
+  avatarUrl?: string
+  verifiedType?: TweetVerifiedType
+  createdAt?: string
+  text: string
+}
+
+export interface TweetCardMeta {
+  authorName: string
+  authorHandle: string
+  avatarUrl?: string
+  verifiedType?: TweetVerifiedType
+  createdAt?: string
+  text: string
+  replies?: number
+  retweets?: number
+  likes?: number
+  quote?: TweetCardQuoteMeta
+  /** True when the video belongs to the quoted tweet rather than the outer tweet. */
+  videoInQuote?: boolean
+}
+
 export interface ParsedTwitterFormat {
   formatId: string
   label: string
@@ -22,6 +48,7 @@ export interface ParsedTwitterVideo {
   playlistIndex?: number
   uploader?: string
   uploadDate?: string
+  tweetCard?: TweetCardMeta
 }
 
 const STD_HEIGHTS = [144, 240, 360, 480, 540, 720, 1080, 1440, 2160, 4320]
@@ -40,6 +67,71 @@ export function isTrustedTwitterCdnUrl(rawUrl: unknown): rawUrl is string {
     return host === 'video.twimg.com' || host.endsWith('.twimg.com')
   } catch {
     return false
+  }
+}
+
+export function sanitizeTweetAvatarUrl(rawUrl: unknown): string | undefined {
+  if (!isTrustedTwitterCdnUrl(rawUrl)) return undefined
+  // Upgrade low-res _normal (48px) / _bigger (73px) avatars to crisp _200x200 for 1080x1920 cards
+  return rawUrl.trim().replace(/_(?:normal|bigger)(\.(?:jpe?g|png|webp))$/i, '_200x200$1')
+}
+
+function cleanTweetBodyText(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw
+    // Strip trailing t.co media/quote links appended by Twitter
+    .replace(/(?:\s*https:\/\/t\.co\/\w+)+\s*$/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim()
+}
+
+function parseSyndicationVerified(user: any): TweetVerifiedType | undefined {
+  const vt = typeof user?.verified_type === 'string' ? user.verified_type.toLowerCase() : ''
+  if (vt === 'business') return 'gold'
+  if (vt === 'government') return 'gray'
+  if (user?.is_blue_verified || user?.verified) return 'blue'
+  return undefined
+}
+
+function buildSyndicationCardMeta(outer: any, videoInQuote: boolean): TweetCardMeta | undefined {
+  if (!outer || typeof outer !== 'object') return undefined
+  const u = outer.user || {}
+  const authorHandle = u.screen_name ? `@${String(u.screen_name).replace(/^@/, '')}` : ''
+  const authorName = (typeof u.name === 'string' && u.name.trim()) ? u.name.trim() : (authorHandle.replace(/^@/, '') || 'X User')
+  if (!authorHandle && !authorName) return undefined
+
+  let quote: TweetCardQuoteMeta | undefined
+  const q = outer.quoted_tweet
+  if (q && typeof q === 'object' && q.__typename !== 'TweetTombstone') {
+    const qu = q.user || {}
+    const qHandle = qu.screen_name ? `@${String(qu.screen_name).replace(/^@/, '')}` : ''
+    const qName = (typeof qu.name === 'string' && qu.name.trim()) ? qu.name.trim() : (qHandle.replace(/^@/, '') || 'X User')
+    quote = {
+      authorName: qName.slice(0, 80),
+      authorHandle: qHandle.slice(0, 50),
+      avatarUrl: sanitizeTweetAvatarUrl(qu.profile_image_url_https),
+      verifiedType: parseSyndicationVerified(qu),
+      createdAt: typeof q.created_at === 'string' ? q.created_at : undefined,
+      text: cleanTweetBodyText(q.text).slice(0, 600),
+    }
+  }
+
+  return {
+    authorName: authorName.slice(0, 80),
+    authorHandle: authorHandle.slice(0, 50),
+    avatarUrl: sanitizeTweetAvatarUrl(u.profile_image_url_https),
+    verifiedType: parseSyndicationVerified(u),
+    createdAt: typeof outer.created_at === 'string' ? outer.created_at : undefined,
+    text: cleanTweetBodyText(outer.text).slice(0, 600),
+    replies: typeof outer.conversation_count === 'number' && outer.conversation_count >= 0 ? outer.conversation_count : undefined,
+    retweets: typeof outer.retweet_count === 'number' && outer.retweet_count >= 0 ? outer.retweet_count : undefined,
+    likes: typeof outer.favorite_count === 'number' && outer.favorite_count >= 0 ? outer.favorite_count : undefined,
+    quote,
+    videoInQuote: videoInQuote || undefined,
   }
 }
 
@@ -84,12 +176,14 @@ export function parseSyndicationTweetPayload(
   }
 
   let targetTweet = data
+  let videoInQuote = false
   let videoMedia = collectVideos(data)
   if (videoMedia.length === 0 && data.quoted_tweet && data.quoted_tweet.__typename !== 'TweetTombstone') {
     const quotedVideos = collectVideos(data.quoted_tweet)
     if (quotedVideos.length > 0) {
       targetTweet = data.quoted_tweet
       videoMedia = quotedVideos
+      videoInQuote = true
     }
   }
 
@@ -182,6 +276,7 @@ export function parseSyndicationTweetPayload(
 
     const durMs = typeof m.video_info?.duration_millis === 'number' ? m.video_info.duration_millis : 0
     const cleanTitle = rawText || (screenName ? `${screenName} video` : `X video ${i + 1}`)
+    const tweetCard = buildSyndicationCardMeta(data, videoInQuote)
     videos.push({
       id: videoMedia.length > 1 ? `${tweetId}_${i + 1}` : tweetId,
       title: cleanTitle.slice(0, 180),
@@ -192,6 +287,7 @@ export function parseSyndicationTweetPayload(
       playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
       uploader,
       uploadDate,
+      tweetCard,
     })
   }
 
