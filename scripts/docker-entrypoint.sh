@@ -31,9 +31,9 @@ except Exception:
     iptables -N GRABBER_EGRESS4 2>/dev/null || true
     iptables -F GRABBER_EGRESS4
     iptables -A GRABBER_EGRESS4 -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
-    # Allow Docker embedded DNS (127.0.0.11:53) and bgutil-pot sidecar (127.0.0.1:4416)
-    iptables -A GRABBER_EGRESS4 -d 127.0.0.11/32 -p udp --dport 53 -j RETURN
-    iptables -A GRABBER_EGRESS4 -d 127.0.0.11/32 -p tcp --dport 53 -j RETURN
+    # Allow Docker embedded DNS (127.0.0.11 — Docker nat OUTPUT rewrites dport 53 to an ephemeral port)
+    # and bgutil-pot sidecar (127.0.0.1:4416)
+    iptables -A GRABBER_EGRESS4 -d 127.0.0.11/32 -j RETURN
     iptables -A GRABBER_EGRESS4 -d 127.0.0.1/32 -p tcp --dport 4416 -j RETURN
     for cidr in \
       0.0.0.0/8 \
