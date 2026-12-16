@@ -136,6 +136,29 @@ def pick_source_address(prefix_str=None):
         return None
 
 
+def is_youtube_url(url):
+    try:
+        from urllib.parse import urlparse
+        h = (urlparse(url).hostname or '').lower()
+        if h.startswith('www.'):
+            h = h[4:]
+        return h in ('youtube.com', 'youtu.be', 'm.youtube.com', 'music.youtube.com') or h.endswith('.youtube.com')
+    except Exception:
+        return False
+
+
+def is_twitter_url(url):
+    try:
+        from urllib.parse import urlparse
+        h = (urlparse(url).hostname or '').lower()
+        for prefix in ('www.', 'mobile.', 'm.'):
+            if h.startswith(prefix):
+                h = h[len(prefix):]
+        return h in ('x.com', 'twitter.com', 't.co')
+    except Exception:
+        return False
+
+
 def build_extractor_args(pot_base_url=None):
     """Configure bgutil-ytdlp-pot-provider when BGUTIL_POT_BASE_URL is set."""
     base = (pot_base_url if pot_base_url is not None else os.environ.get('BGUTIL_POT_BASE_URL', '')).strip()
@@ -217,9 +240,7 @@ def run_download(cmd):
         'no_warnings': False,
         'progress_hooks': [make_progress_hook(ctx)],
         'post_hooks': [make_post_hook(ctx)],
-        # Enable YouTube's signature/n challenge solver. Without ejs:github
-        # YouTube returns only storyboards for most modern videos.
-        'remote_components': ['ejs:github'],
+        # Enable YouTube's signature/n challenge solver only on YouTube URLs.
         'max_filesize': int(cmd.get('max_filesize') or DEFAULT_MAX_FILESIZE),
         'match_filter': make_match_filter(int(cmd.get('max_duration') or DEFAULT_MAX_DURATION)),
         # NOTE: we deliberately do NOT pin player_client. yt-dlp's default set
@@ -227,7 +248,11 @@ def run_download(cmd):
         # yields downloadable formats without a PO token — benchmarks showed
         # pinning to tv/web_safari was slower or broke downloadability.
     }
-    if impersonate is not None:
+    yt = is_youtube_url(cmd.get('url') or '')
+    tw = is_twitter_url(cmd.get('url') or '')
+    if yt:
+        opts['remote_components'] = ['ejs:github']
+    if impersonate is not None and not yt and not tw:
         opts['impersonate'] = impersonate
     # Audio-only: ask yt-dlp to extract to MP3 so apps like CapCut (which
     # rejects webm/opus / m4a/AAC-LC raw streams) can import the file.
@@ -245,9 +270,10 @@ def run_download(cmd):
         src_ip = pick_source_address()
         if src_ip:
             opts['source_address'] = src_ip
-    ext_args = build_extractor_args()
-    if ext_args:
-        opts['extractor_args'] = ext_args
+    if yt:
+        ext_args = build_extractor_args()
+        if ext_args:
+            opts['extractor_args'] = ext_args
     # Direct media links (.m3u8/.mp4 pasted straight in) usually sit behind a
     # CDN that only answers requests carrying the referring page's headers.
     # A browser sends those automatically; a server fetch has to be told.
@@ -296,12 +322,17 @@ def run_download(cmd):
 def run_extract_info(cmd):
     """Metadata-only extraction (no download). Runs in the warm worker so it
     skips the ~0.5-1.5s cold Python+extractor load a fresh CLI spawn pays."""
+    url = cmd.get('url') or ''
+    yt = is_youtube_url(url)
+    tw = is_twitter_url(url)
+
     impersonate = None
-    try:
-        from yt_dlp.networking.impersonate import ImpersonateTarget
-        impersonate = ImpersonateTarget(client='chrome')
-    except Exception:
-        pass
+    if not yt and not tw:
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            impersonate = ImpersonateTarget(client='chrome')
+        except Exception:
+            pass
 
     opts = {
         'noplaylist': cmd.get('no_playlist', True),
@@ -309,9 +340,10 @@ def run_extract_info(cmd):
         'skip_download': True,
         'quiet': True,
         'no_warnings': True,
-        'remote_components': ['ejs:github'],
         # No player_client pin — default set is fastest (see run_download note).
     }
+    if yt:
+        opts['remote_components'] = ['ejs:github']
     if impersonate is not None:
         opts['impersonate'] = impersonate
     if cmd.get('proxy'):
@@ -320,9 +352,10 @@ def run_extract_info(cmd):
         src_ip = pick_source_address()
         if src_ip:
             opts['source_address'] = src_ip
-    ext_args = build_extractor_args()
-    if ext_args:
-        opts['extractor_args'] = ext_args
+    if yt:
+        ext_args = build_extractor_args()
+        if ext_args:
+            opts['extractor_args'] = ext_args
     hdrs = build_http_headers(cmd)
     if hdrs:
         opts['http_headers'] = hdrs

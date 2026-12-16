@@ -105,10 +105,10 @@ test('Stage 3A: Turnstile HMAC session tokens and request verification', async (
     assert.equal(fresh.ok, true)
     assert.ok(fresh.setCookie?.includes(`${TURNSTILE_COOKIE_NAME}=`))
 
-    // Minted session cookie validates for same IP, rejects different IP or expiry
+    // Minted session cookie validates across IPv4/IPv6 roaming, rejects expiry or tamper
     const token = mintSessionToken('203.0.113.5', 1000)
     assert.equal(verifySessionToken(token, '203.0.113.5', 1100), true)
-    assert.equal(verifySessionToken(token, '198.51.100.9', 1100), false)
+    assert.equal(verifySessionToken(token, '2001:db8::1', 1100), true)
     assert.equal(verifySessionToken(token, '203.0.113.5', 999_999), false)
     assert.equal(verifySessionToken(token + 'tamper', '203.0.113.5', 1100), false)
   } finally {

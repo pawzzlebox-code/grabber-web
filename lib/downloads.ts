@@ -371,6 +371,148 @@ function isTwitterUrl(url: string): boolean {
   } catch { return false }
 }
 
+/**
+ * Extract numeric tweet ID from standard x.com / twitter.com status URLs.
+ * Returns null for shortlinks (t.co) or non-status URLs so yt-dlp handles them.
+ */
+function extractTweetId(url: string): string | null {
+  try {
+    const u = new URL(url)
+    const host = u.hostname.toLowerCase().replace(/^(www|mobile|m)\./, '')
+    if (host !== 'x.com' && host !== 'twitter.com') return null
+    const m = /\/status(?:es)?\/(\d{6,25})/i.exec(u.pathname)
+    return m ? m[1] : null
+  } catch { return null }
+}
+
+function syndicationToken(tweetId: string): string {
+  return ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '')
+}
+
+function parseVariantHeight(variantUrl: string): number {
+  const m = /\/(\d{2,4})x(\d{2,4})\//.exec(variantUrl)
+  if (!m) return 0
+  return parseInt(m[2], 10) || 0
+}
+
+/**
+ * Fast-path (~250ms) metadata lookup for X/Twitter video tweets using Twitter's
+ * public syndication JSON endpoint, bypassing yt-dlp's GraphQL + HLS manifest
+ * round-trips. Returns:
+ *   - `VideoInfo[]` when 1+ MP4 videos/GIFs are found (with direct CDN URLs)
+ *   - `'no_video'` when the tweet clearly has only photos/text (lets caller switch
+ *     to gallery-dl immediately without wasting ~1s in yt-dlp)
+ *   - `null` for any edge case (age-gated, quote-tweet video, timeout, error) so
+ *     the caller falls back transparently to yt-dlp.
+ */
+async function tryFastTwitterInfo(url: string): Promise<VideoInfo[] | 'no_video' | null> {
+  const tweetId = extractTweetId(url)
+  if (!tweetId) return null
+
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 2500)
+  try {
+    const endpoint = `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=${syndicationToken(tweetId)}`
+    const res = await fetch(endpoint, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: ac.signal,
+    })
+    if (!res.ok) return null
+    const data = await res.json() as any
+    if (!data || data.__typename === 'TweetTombstone') return null
+
+    const mediaList: any[] = Array.isArray(data.mediaDetails) ? data.mediaDetails : []
+    const videoMedia = mediaList.filter((m) => m && (m.type === 'video' || m.type === 'animated_gif'))
+
+    if (videoMedia.length === 0) {
+      // If there's a quoted tweet, it might contain a video — let yt-dlp check it.
+      if (data.quoted_tweet) return null
+      // Photo-only tweet: immediately signal so client switches to photo downloader fast.
+      if (mediaList.some((m) => m?.type === 'photo') || (Array.isArray(data.photos) && data.photos.length > 0)) {
+        return 'no_video'
+      }
+      return null
+    }
+
+    const screenName = data.user?.screen_name ? `@${String(data.user.screen_name).replace(/^@/, '')}` : undefined
+    const uploader = screenName || data.user?.name || undefined
+    const rawText = typeof data.text === 'string'
+      ? data.text.replace(/\s*https:\/\/t\.co\/\w+\s*$/g, '').trim()
+      : ''
+    let uploadDate: string | undefined
+    if (typeof data.created_at === 'string') {
+      const d = new Date(data.created_at)
+      if (!Number.isNaN(d.getTime())) {
+        uploadDate = d.toISOString().slice(0, 10).replace(/-/g, '')
+      }
+    }
+
+    const videos: VideoInfo[] = []
+    for (let i = 0; i < videoMedia.length; i++) {
+      const m = videoMedia[i]
+      const variants: any[] = Array.isArray(m.video_info?.variants) ? m.video_info.variants : []
+      const mp4s = variants
+        .filter((v) => v && v.content_type === 'video/mp4' && typeof v.url === 'string')
+        .map((v) => ({
+          url: v.url as string,
+          bitrate: typeof v.bitrate === 'number' ? v.bitrate : 0,
+          height: parseVariantHeight(v.url),
+        }))
+        .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+
+      if (mp4s.length === 0) return null
+
+      const seen = new Set<string>()
+      const formats: VideoInfo['formats'] = []
+      for (const v of mp4s) {
+        if (v.height >= 360) {
+          const label = displayHeight(v.height)
+          if (!seen.has(label)) {
+            seen.add(label)
+            formats.push({
+              formatId: `b[height<=${v.height}]`,
+              label,
+              ext: 'mp4',
+              directUrl: v.url,
+            })
+          }
+        }
+      }
+      if (formats.length > 0) {
+        formats[0] = { ...formats[0], formatId: 'b', best: true, directUrl: mp4s[0].url }
+      } else {
+        formats.push({
+          formatId: 'b',
+          label: 'Best Quality',
+          ext: 'mp4',
+          best: true,
+          directUrl: mp4s[0].url,
+        })
+      }
+
+      const durMs = typeof m.video_info?.duration_millis === 'number' ? m.video_info.duration_millis : 0
+      const cleanTitle = rawText || (screenName ? `${screenName} video` : `X video ${i + 1}`)
+      videos.push({
+        id: videoMedia.length > 1 ? `${tweetId}_${i + 1}` : tweetId,
+        title: cleanTitle.slice(0, 180),
+        thumbnail: typeof m.media_url_https === 'string' ? m.media_url_https : '',
+        duration: durMs > 0 ? Math.round(durMs / 1000) : 0,
+        formats,
+        url,
+        playlistIndex: videoMedia.length > 1 ? i + 1 : undefined,
+        uploader,
+        uploadDate,
+      })
+    }
+
+    return videos.length > 0 ? videos : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // Display-normalize odd encoder rungs (538p → 540p) while keeping the real
 // height in the format selector. Snaps to a standard rung when within 5%,
 // otherwise rounds to the nearest 10.
@@ -508,6 +650,16 @@ export async function fetchVideoInfo(
   }
 
   const twitter = isTwitterUrl(url)
+  if (twitter && attempt === 0 && !overrideProxy) {
+    const fast = await tryFastTwitterInfo(url)
+    if (fast === 'no_video') {
+      throw new Error('No video could be found in this tweet.')
+    }
+    if (fast && fast.length > 0) {
+      infoCache.set(cacheKey, fast)
+      return fast
+    }
+  }
   const proxyA = proxyArgs(url)
   const proxy = overrideProxy ?? (proxyA.length ? proxyA[1] : undefined)
 

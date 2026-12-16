@@ -968,14 +968,23 @@ export default function GrabberApp() {
     if (!u) return
     setError('')
     try {
-      const turnstileToken = await ensureTurnstileSession()
-      const res = await fetch('/api/photos', {
+      let turnstileToken = await ensureTurnstileSession()
+      let res = await fetch('/api/photos', {
         method: 'POST',
         headers: requestHeaders(true, turnstileToken),
         credentials: 'same-origin',
         body: JSON.stringify({ url: u }),
       })
-      if (res.status === 403) resetTurnstileSession()
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        res = await fetch('/api/photos', {
+          method: 'POST',
+          headers: requestHeaders(true, turnstileToken),
+          credentials: 'same-origin',
+          body: JSON.stringify({ url: u }),
+        })
+      }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start photo download')
       const newJob: PhotoJob = { id: data.id, url: u, status: 'downloading', files: [], startedAt: Date.now() }
@@ -1033,15 +1042,23 @@ export default function GrabberApp() {
     const timeoutId = setTimeout(() => ac.abort(), 45_000)
 
     try {
-      const turnstileToken = await ensureTurnstileSession()
+      let turnstileToken = await ensureTurnstileSession()
       const refQ = referer.trim() ? `&referer=${encodeURIComponent(referer.trim())}` : ''
       const path = `/api/info?url=${encodeURIComponent(trimmedUrl)}${refQ}`
-      const res = await fetch(path, {
+      let res = await fetch(path, {
         headers: requestHeaders(false, turnstileToken),
         credentials: 'same-origin',
         signal: ac.signal,
       })
-      if (res.status === 403) resetTurnstileSession()
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        res = await fetch(path, {
+          headers: requestHeaders(false, turnstileToken),
+          credentials: 'same-origin',
+          signal: ac.signal,
+        })
+      }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to fetch')
       const vids: VideoInfo[] = data.videos || (data.id ? [data] : [])
@@ -1095,24 +1112,34 @@ export default function GrabberApp() {
     const xferShare = 0.85
 
     try {
-      const turnstileToken = await ensureTurnstileSession()
-      const res = await fetch('/api/download', {
+      const dlBody = JSON.stringify({
+        url: video.url,
+        formatId,
+        title: video.title,
+        thumbnail: video.thumbnail,
+        playlistIndex: video.playlistIndex,
+        verticalPad: settings.verticalPad,
+        duration: video.duration,
+        instantMode: useInstant,
+        referer: referer.trim() || undefined,
+      })
+      let turnstileToken = await ensureTurnstileSession()
+      let res = await fetch('/api/download', {
         method: 'POST',
         headers: requestHeaders(true, turnstileToken),
         credentials: 'same-origin',
-        body: JSON.stringify({
-          url: video.url,
-          formatId,
-          title: video.title,
-          thumbnail: video.thumbnail,
-          playlistIndex: video.playlistIndex,
-          verticalPad: settings.verticalPad,
-          duration: video.duration,
-          instantMode: useInstant,
-          referer: referer.trim() || undefined,
-        }),
+        body: dlBody,
       })
-      if (res.status === 403) resetTurnstileSession()
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        res = await fetch('/api/download', {
+          method: 'POST',
+          headers: requestHeaders(true, turnstileToken),
+          credentials: 'same-origin',
+          body: dlBody,
+        })
+      }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start download')
 

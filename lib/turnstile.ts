@@ -29,31 +29,36 @@ function signPayload(payload: string): string {
   return crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url')
 }
 
-/** Mint an HMAC-signed token bound to expiry + hashed client IP. */
-export function mintSessionToken(ip: string, nowSec = Math.floor(Date.now() / 1000)): string {
+/**
+ * Mint an HMAC-signed short-lived session token (expiry + random nonce).
+ *
+ * Deliberately NOT bound to exact client IP: mobile clients behind Cloudflare
+ * frequently roam between IPv4/IPv6 (Happy Eyeballs), iCloud Private Relay, or
+ * carrier CGNAT pools between consecutive requests. The cookie is HttpOnly,
+ * Secure, SameSite=Lax, and HMAC-signed with a 256-bit secret, while per-IP
+ * rate limiting still runs independently on every request.
+ */
+export function mintSessionToken(_ip = '', nowSec = Math.floor(Date.now() / 1000)): string {
   const exp = nowSec + SESSION_TTL_SEC
-  const ipHash = crypto.createHash('sha256').update(ip).digest('base64url').slice(0, 16)
-  const payload = `${exp}.${ipHash}`
+  const nonce = crypto.randomBytes(12).toString('base64url')
+  const payload = `${exp}.${nonce}`
   const sig = signPayload(payload)
   return `${payload}.${sig}`
 }
 
 export function verifySessionToken(
   token: string | undefined | null,
-  ip: string,
+  _ip = '',
   nowSec = Math.floor(Date.now() / 1000),
 ): boolean {
   if (!token) return false
   const parts = token.split('.')
   if (parts.length !== 3) return false
-  const [expStr, ipHash, sig] = parts
+  const [expStr, nonce, sig] = parts
   const exp = parseInt(expStr, 10)
-  if (!Number.isFinite(exp) || exp <= nowSec) return false
+  if (!Number.isFinite(exp) || exp <= nowSec || !nonce) return false
 
-  const expectedIpHash = crypto.createHash('sha256').update(ip).digest('base64url').slice(0, 16)
-  if (ipHash !== expectedIpHash) return false
-
-  const expectedSig = signPayload(`${expStr}.${ipHash}`)
+  const expectedSig = signPayload(`${expStr}.${nonce}`)
   const a = Buffer.from(sig, 'utf-8')
   const b = Buffer.from(expectedSig, 'utf-8')
   if (a.length !== b.length) return false
