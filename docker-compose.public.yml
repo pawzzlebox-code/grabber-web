@@ -1,20 +1,15 @@
-# Grabber Public Production Stack (Stage 5)
+# Grabber Public Production Stack (Stage 5 — Hardened)
 #
 # Services:
 #   - web:        Next.js public app + split yt-dlp/gallery-dl worker pools
 #                 Bound strictly to 127.0.0.1:3000 on the host so internal
 #                 health checks stay loopback-only while Caddy/Cloudflare handles TLS.
-#   - bgutil-pot: YouTube PO token provider sidecar (cookie-less YouTube support)
-#   - caddy:      Reverse proxy with TLS, security headers, and /api/internal/* block
-#
-# Quick start:
-#   cp .env.public.example .env.public
-#   # edit .env.public (PUBLIC_ORIGIN, TURNSTILE_*, etc.)
-#   docker compose -f docker-compose.public.yml up -d --build
+#   - bgutil-pot: YouTube PO token provider sidecar (pinned digest, read-only, cap_drop ALL)
+#   - caddy:      Reverse proxy with Cloudflare mTLS, trusted_proxies, CSP, and stealth headers
 
 services:
   bgutil-pot:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    image: brainicism/bgutil-ytdlp-pot-provider@sha256:d7d34108b76e52c7d3b575fe9e797e4bf41c1b2a08f80c5292eff6f851ce8472
     container_name: grabber-pot
     # Override default `--host 0.0.0.0` so Node dual-stack binds IPv6 + IPv4, and
     # share `web`'s network namespace (`service:web`) so bgutil-pot can bind the
@@ -25,6 +20,13 @@ services:
       - web
     restart: unless-stopped
     init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
     mem_limit: 512m
     pids_limit: 128
 
@@ -38,8 +40,9 @@ services:
         NEXT_PUBLIC_SUPPORT_URL: ${NEXT_PUBLIC_SUPPORT_URL:-}
         NEXT_PUBLIC_DMCA_EMAIL: ${NEXT_PUBLIC_DMCA_EMAIL:-}
     container_name: grabber-public
-    # Entrypoint programs `ip -6 route replace local <upper-/65> dev lo` and then
-    # permanently drops to UID/GID `node` with `--inh-caps=-all --bounding-set=-all`.
+    # Entrypoint programs `ip -6 route replace local <upper-/65> dev lo` + UID-1000
+    # kernel egress SSRF rules, then permanently drops to UID/GID `node` with
+    # `--inh-caps=-all --bounding-set=-all --no-new-privs`.
     user: "0:0"
     cap_add:
       - NET_ADMIN
@@ -55,6 +58,8 @@ services:
     environment:
       BGUTIL_POT_BASE_URL: http://bgutil-pot:4416
       DATA_DIR: /data
+      DOCKER_WEB_IPV6: ${DOCKER_WEB_IPV6:-2a02:c207:2384:8571:4000::10}
+      DOCKER_IPV6_SUBNET: ${DOCKER_IPV6_SUBNET:-2a02:c207:2384:8571:4000::/80}
       # Place ephemeral media downloads on disk-backed container storage (/var/tmp)
       # so multi-hundred-MB downloads never count against the RAM cgroup limit.
       TMPDIR: /var/tmp
@@ -64,7 +69,7 @@ services:
       - "127.0.0.1:3000:3000"
     mem_limit: ${WEB_MEM_LIMIT:-5g}
     pids_limit: ${WEB_PIDS_LIMIT:-384}
-    # Small bounded RAM tmpfs for OS/IPC pipes (safely below mem_limit: 3g)
+    # Small bounded RAM tmpfs for OS/IPC pipes
     tmpfs:
       - /tmp:size=256m,mode=1777
     volumes:
@@ -78,13 +83,22 @@ services:
     image: caddy:2-alpine
     container_name: grabber-caddy
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
     ports:
       - "80:80"
       - "443:443"
     environment:
       PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-downloadanyvideo.click}
+      CADDY_ORIGIN_PULL_MODE: ${CADDY_ORIGIN_PULL_MODE:-verify_if_given}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs/cloudflare-origin-pull-ca.pem:/etc/caddy/certs/cloudflare-origin-pull-ca.pem:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

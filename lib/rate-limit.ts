@@ -1,7 +1,10 @@
 // Per-IP sliding-window rate limiter, active concurrency tracker (BUG-09),
-// client IP extraction, and fallback proxy pool rotation (Phase 3A/3B).
+// IPv6 /64 bucket canonicalization (HIGH-06), client IP extraction, and
+// fallback proxy pool rotation (Phase 3A/3B).
 
+import net from 'net'
 import type { NextRequest } from 'next/server'
+import { parseIpv6Groups } from './security.ts'
 
 export interface RateLimitResult {
   allowed: boolean
@@ -10,8 +13,49 @@ export interface RateLimitResult {
 }
 
 /**
- * Bounded per-IP sliding-window limiter. Caps tracked IP buckets so an IP-spray
- * flood cannot OOM Node.js.
+ * Canonicalize a client IP into a rate-limit / concurrency bucket key (HIGH-06):
+ *   - IPv4 (and ::ffff:a.b.c.d IPv4-mapped IPv6) -> exact IPv4 `a.b.c.d`
+ *   - IPv6 -> `/64` subscriber prefix `xxxx:xxxx:xxxx:xxxx::/64` so single-VPS or
+ *     ISP `/64` rotation cannot bypass per-IP quotas or evict the LRU limiter map.
+ */
+export function rateLimitBucketKey(rawIp: string): string {
+  const cleaned = (rawIp || '').trim().replace(/^\[|\]$/g, '').split('%')[0]
+  if (!cleaned) return '127.0.0.1'
+
+  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(cleaned)
+  if (v4Mapped && net.isIP(v4Mapped[1]) === 4) {
+    return v4Mapped[1]
+  }
+
+  const fam = net.isIP(cleaned)
+  if (fam === 4) return cleaned
+  if (fam === 6) {
+    const g = parseIpv6Groups(cleaned)
+    if (g) {
+      // IPv4-mapped hex form (e.g. ::ffff:cb00:7105)
+      if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+        return `${(g[6] >>> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >>> 8) & 0xff}.${g[7] & 0xff}`
+      }
+      return `${g[0].toString(16)}:${g[1].toString(16)}:${g[2].toString(16)}:${g[3].toString(16)}::/64`
+    }
+  }
+  return cleaned.toLowerCase()
+}
+
+function normalizeLimiterKey(key: string): string {
+  const raw = (key || '').trim()
+  if (!raw) return '127.0.0.1'
+  // Support namespace-prefixed keys like `verify:<ip>` while still canonicalizing IPv6 /64
+  const prefixMatch = /^([a-z_]+):(.+)$/i.exec(raw)
+  if (prefixMatch && (net.isIP(prefixMatch[2].replace(/^\[|\]$/g, '').split('%')[0]) !== 0)) {
+    return `${prefixMatch[1].toLowerCase()}:${rateLimitBucketKey(prefixMatch[2])}`
+  }
+  return rateLimitBucketKey(raw)
+}
+
+/**
+ * Bounded per-IP (/32 IPv4, /64 IPv6) sliding-window limiter. Caps tracked
+ * buckets so an IP-spray flood cannot OOM Node.js.
  */
 export class SlidingWindowLimiter {
   private readonly hits = new Map<string, number[]>()
@@ -25,7 +69,8 @@ export class SlidingWindowLimiter {
     this.maxKeys = Math.max(100, opts.maxKeys ?? 10_000)
   }
 
-  check(key: string, now = Date.now()): RateLimitResult {
+  check(rawKey: string, now = Date.now()): RateLimitResult {
+    const key = normalizeLimiterKey(rawKey)
     const cutoff = now - this.windowMs
     const existing = this.hits.get(key)
     const timestamps = existing ? existing.filter(ts => ts > cutoff) : []
@@ -79,8 +124,8 @@ export class SlidingWindowLimiter {
 }
 
 /**
- * Tracks active jobs per IP so one visitor cannot monopolize worker slots.
- * Idempotent release by jobId ensures a job never leaks or double-decrements.
+ * Tracks active jobs per IP (/32 IPv4, /64 IPv6) so one visitor cannot monopolize
+ * worker slots. Idempotent release by jobId ensures a job never leaks or double-decrements.
  */
 export class ConcurrencyTracker {
   private readonly activeByIp = new Map<string, Set<string>>()
@@ -91,7 +136,8 @@ export class ConcurrencyTracker {
     this.maxPerIp = Math.max(1, maxPerIp)
   }
 
-  tryAcquire(ip: string, jobId: string): boolean {
+  tryAcquire(rawIp: string, jobId: string): boolean {
+    const ip = rateLimitBucketKey(rawIp)
     let set = this.activeByIp.get(ip)
     if (set && set.size >= this.maxPerIp) {
       return false
@@ -115,8 +161,8 @@ export class ConcurrencyTracker {
     if (set.size === 0) this.activeByIp.delete(ip)
   }
 
-  activeFor(ip: string): number {
-    return this.activeByIp.get(ip)?.size ?? 0
+  activeFor(rawIp: string): number {
+    return this.activeByIp.get(rateLimitBucketKey(rawIp))?.size ?? 0
   }
 
   get totalActive(): number {
@@ -131,8 +177,8 @@ export class ConcurrencyTracker {
 
 /**
  * Extract the real client IP from incoming request headers.
- * Prefers CF-Connecting-IP (Cloudflare edge), then first X-Forwarded-For hop,
- * then X-Real-IP.
+ * Prefers CF-Connecting-IP (sanitized by Caddy trusted_proxies), then first
+ * X-Forwarded-For hop, then X-Real-IP.
  */
 export function clientIpFrom(req: Pick<NextRequest, 'headers'>): string {
   const cf = req.headers.get('cf-connecting-ip')?.trim()

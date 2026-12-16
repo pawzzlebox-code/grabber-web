@@ -6,7 +6,7 @@ import { spawn, ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { sanitizePublicError } from './security'
+import { isContainedRegularFile, isUuidV4, sanitizePublicError } from './security'
 import { ipConcurrency } from './rate-limit'
 import { analytics } from './analytics'
 
@@ -60,7 +60,9 @@ const MAX_PHOTO_QUEUE = Math.max(1, parseInt(process.env.MAX_PHOTO_QUEUE || '10'
 const MIN_FREE_BYTES = parseInt(process.env.MIN_FREE_BYTES || String(200 * 1024 * 1024), 10)
 
 const photoJobs = new Map<string, PhotoJob>()
-const PHOTOS_DIR = path.join(os.tmpdir(), 'grabber-photos')
+export const PHOTOS_DIR = path.join(os.tmpdir(), 'grabber-photos')
+
+const DISALLOWED_SIDECAR_EXT = new Set(['.json', '.part', '.tmp', '.ytdl'])
 
 if (!fs.existsSync(PHOTOS_DIR)) fs.mkdirSync(PHOTOS_DIR, { recursive: true })
 
@@ -200,6 +202,7 @@ export function activePhotoJobCount(): number {
 }
 
 export function deletePhotoJob(id: string) {
+  if (!isUuidV4(id)) return
   const job = photoJobs.get(id)
   if (job) {
     if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
@@ -264,7 +267,7 @@ function prepareFile(job: PhotoJob, file: PhotoFile) {
     if (job.cancelled) return
     readMetadata(job, file)
     if (file.kind === 'video') {
-      const probe = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+      const probe = await run('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-select_streams', 'v:0',
         '-show_entries', 'stream=codec_name:format=duration', '-of', 'json', file.fullPath])
       try {
         const j = JSON.parse(probe.stdout)
@@ -274,13 +277,13 @@ function prepareFile(job: PhotoJob, file: PhotoFile) {
       } catch {}
       if (job.cancelled) return
       const poster = file.fullPath + '.poster.jpg'
-      const p = await run('ffmpeg', ['-v', 'error', '-y', '-ss', '0.1', '-i', file.fullPath,
+      const p = await run('ffmpeg', ['-v', 'error', '-y', '-protocol_whitelist', 'file,pipe', '-ss', '0.1', '-i', file.fullPath,
         '-frames:v', '1', '-vf', 'scale=480:-2', poster])
       if (p.code === 0 && fs.existsSync(poster)) file.posterPath = poster
     }
     if (job.cancelled) return
     const thumb = file.fullPath + '.thumb.jpg'
-    const t = await run('ffmpeg', ['-v', 'error', '-y', '-i', file.posterPath || file.fullPath,
+    const t = await run('ffmpeg', ['-v', 'error', '-y', '-protocol_whitelist', 'file,pipe', '-i', file.posterPath || file.fullPath,
       '-frames:v', '1', '-vf', 'scale=32:32:force_original_aspect_ratio=increase,crop=32:32', thumb])
     if (t.code === 0 && fs.existsSync(thumb)) file.thumbPath = thumb
   }).catch(() => {})
@@ -302,6 +305,9 @@ export function buildGalleryDlArgs(jobDir: string, url: string): string[] {
 }
 
 export function startPhotoJob(id: string, url: string): PhotoJob {
+  if (!isUuidV4(id)) {
+    throw new Error('Invalid photo job ID.')
+  }
   const free = freeDiskBytes()
   if (free !== null && free < MIN_FREE_BYTES) {
     reclaimPhotoSpace()
@@ -370,14 +376,17 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
         if (candidate.startsWith('[')) continue
         if (/^([A-Za-z]:[\\/]|\/)/.test(candidate)) {
           if (job.files.length >= MAX_PHOTO_ITEMS) continue
-          if (!fs.existsSync(candidate)) continue
+          const ext = path.extname(candidate).toLowerCase()
+          if (DISALLOWED_SIDECAR_EXT.has(ext)) continue
+          if (!isContainedRegularFile(candidate, jobDir)) continue
           let size = 0
           try { size = fs.statSync(candidate).size } catch {}
+          const realPath = fs.realpathSync(candidate)
           const file: PhotoFile = {
-            name: path.basename(candidate),
+            name: path.basename(realPath),
             size,
-            fullPath: candidate,
-            kind: VIDEO_EXT.has(path.extname(candidate).toLowerCase()) ? 'video' : 'photo',
+            fullPath: realPath,
+            kind: VIDEO_EXT.has(ext) ? 'video' : 'photo',
           }
           job.files.push(file)
           prepareFile(job, file)

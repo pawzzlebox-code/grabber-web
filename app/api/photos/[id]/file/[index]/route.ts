@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getPhotoJob, markPhotoFileServed } from '@/lib/photos'
-import { corsHeadersFor, isAllowedOrigin } from '@/lib/security'
+import { getPhotoJob, markPhotoFileServed, PHOTOS_DIR } from '@/lib/photos'
+import {
+  corsHeadersFor,
+  isAllowedOrigin,
+  isContainedRegularFile,
+  isUuidV4,
+  MEDIA_RESPONSE_SECURITY_HEADERS,
+} from '@/lib/security'
 import fs from 'fs'
 import path from 'path'
 
@@ -27,34 +33,45 @@ export async function OPTIONS(req: NextRequest) {
 
 // ?v=thumb — the 32px square preview; ?v=poster — a video's frame (both JPEG,
 // made in lib/photos.ts prepareFile). No ?v — the file itself.
-export async function GET(req: NextRequest, { params }: { params: { id: string; index: string } }) {
+export async function GET(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string; index: string }> },
+) {
   const origin = req.headers.get('origin')
   if (!isAllowedOrigin(origin)) {
     return new Response('Origin not allowed', { status: 403 })
   }
   const cors = corsHeadersFor(origin, 'GET, OPTIONS')
 
-  const job = getPhotoJob(params.id)
+  const { id, index } = await params
+  if (!isUuidV4(id) || !/^\d{1,3}$/.test(index)) {
+    return new Response('Not found', { status: 404, headers: cors })
+  }
+
+  const job = getPhotoJob(id)
   if (!job) return new Response('Not found', { status: 404, headers: cors })
-  const idx = parseInt(params.index, 10)
+  const idx = parseInt(index, 10)
   const file = job.files[idx]
   if (!file) return new Response('File not found', { status: 404, headers: cors })
   const variant = req.nextUrl.searchParams.get('v')
   const filePath = variant === 'thumb' ? file.thumbPath
     : variant === 'poster' ? file.posterPath
     : file.fullPath
-  if (!filePath || !fs.existsSync(filePath)) return new Response('File not found', { status: 404, headers: cors })
+
+  const jobDir = path.join(PHOTOS_DIR, id)
+  if (!filePath || !isContainedRegularFile(filePath, jobDir)) {
+    return new Response('File not found', { status: 404, headers: cors })
+  }
 
   const stat = fs.statSync(filePath)
   const stream = fs.createReadStream(filePath)
   const isFullFile = !variant
-  const jobId = params.id
   const webStream = new ReadableStream({
     start(controller) {
       stream.on('data', (chunk) => controller.enqueue(chunk))
       stream.on('end', () => {
         controller.close()
-        if (isFullFile) markPhotoFileServed(jobId, idx)
+        if (isFullFile) markPhotoFileServed(id, idx)
       })
       stream.on('error', (err) => controller.error(err))
     },
@@ -66,6 +83,7 @@ export async function GET(req: NextRequest, { params }: { params: { id: string; 
       'Content-Type': mime(filePath),
       'Content-Length': String(stat.size),
       'Cache-Control': 'no-store',
+      ...MEDIA_RESPONSE_SECURITY_HEADERS,
       ...cors,
     },
   })

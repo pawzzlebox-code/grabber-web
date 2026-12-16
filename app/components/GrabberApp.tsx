@@ -209,7 +209,7 @@ function isImageLink(url: string): boolean {
 }
 
 // yt-dlp's wordings for "this post has no video" — see fetchInfo.
-const NO_VIDEO_HERE = /no video could be found|there is no video|unsupported url/i
+const NO_VIDEO_HERE = /no video could be found|there is no video|unsupported url|url is not supported/i
 
 function isTwitterUrl(url: string): boolean {
   try {

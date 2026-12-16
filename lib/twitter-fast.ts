@@ -26,6 +26,23 @@ export interface ParsedTwitterVideo {
 
 const STD_HEIGHTS = [144, 240, 360, 480, 540, 720, 1080, 1440, 2160, 4320]
 
+/**
+ * Verify that an X/Twitter direct media URL points strictly to Twitter's official
+ * `video.twimg.com` / `*.twimg.com` HTTPS CDN (HIGH-03: prevents third-party
+ * `api.fxtwitter.com` payloads from smuggling arbitrary origins into `mintStreamToken`).
+ */
+export function isTrustedTwitterCdnUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
+  try {
+    const u = new URL(rawUrl.trim())
+    if (u.protocol !== 'https:' || u.username || u.password || u.port) return false
+    const host = u.hostname.toLowerCase().replace(/\.$/, '')
+    return host === 'video.twimg.com' || host.endsWith('.twimg.com')
+  } catch {
+    return false
+  }
+}
+
 export function displayHeight(h: number): string {
   for (const s of STD_HEIGHTS) {
     if (Math.abs(h - s) / s <= 0.05) return `${s}p`
@@ -115,7 +132,7 @@ export function parseSyndicationTweetPayload(
 
     const variants: any[] = Array.isArray(m.video_info?.variants) ? m.video_info.variants : []
     const mp4s = variants
-      .filter((v) => v && v.content_type === 'video/mp4' && typeof v.url === 'string')
+      .filter((v) => v && v.content_type === 'video/mp4' && isTrustedTwitterCdnUrl(v.url))
       .map((v) => {
         const parsed = parseVariantDimensions(v.url)
         // Use m.original_info ONLY when /WxH/ is absent from the variant URL (e.g. tweet_video GIFs)

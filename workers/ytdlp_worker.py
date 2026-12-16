@@ -115,6 +115,103 @@ DEFAULT_MAX_FILESIZE = int(os.environ.get('MAX_FILESIZE_BYTES', str(500 * 1024 *
 DEFAULT_MAX_DURATION = int(os.environ.get('MAX_DURATION_SEC', '2700'))
 
 
+def _build_self_networks():
+    nets = [
+        ipaddress.ip_network('100.64.0.0/10'),
+        ipaddress.ip_network('198.18.0.0/15'),
+        ipaddress.ip_network('64:ff9b:1::/48'),
+        ipaddress.ip_network('100::/64'),
+        ipaddress.ip_network('2001::/32'),
+        ipaddress.ip_network('2001:2::/48'),
+        ipaddress.ip_network('2001:db8::/32'),
+    ]
+    for env_name in ('SELF_IPV4', 'SELF_IP_CIDRS', 'IPV6_ROTATE_PREFIX', 'DOCKER_IPV6_SUBNET'):
+        raw = (os.environ.get(env_name) or '').strip()
+        if not raw:
+            continue
+        for part in raw.split(','):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(part, strict=False))
+            except Exception:
+                pass
+    return tuple(nets)
+
+
+def _is_blocked_worker_ip(addr_str, port=None):
+    clean = str(addr_str).strip().strip('[]').split('%')[0]
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except Exception:
+        return True
+
+    # Allow bgutil-pot PO-token sidecar strictly on TCP port 4416
+    try:
+        p_num = int(port) if port is not None else 0
+    except Exception:
+        p_num = 0
+    if p_num == 4416:
+        pot_allowed = {'127.0.0.1', '::1'}
+        web_v6 = (os.environ.get('DOCKER_WEB_IPV6') or '').strip()
+        if web_v6:
+            try:
+                pot_allowed.add(str(ipaddress.ip_address(web_v6)))
+            except Exception:
+                pass
+        if str(ip_obj) in pot_allowed:
+            return False
+
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_blocked_worker_ip(str(ip_obj.ipv4_mapped), 0)
+        if ip_obj.sixtofour is not None:
+            return _is_blocked_worker_ip(str(ip_obj.sixtofour), 0)
+        raw_b = ip_obj.packed
+        # NAT64 well-known 64:ff9b::/96 and SIIT ::ffff:0:0:0/96
+        if raw_b[:12] == b'\x00\x64\xff\x9b' + (b'\x00' * 8) or raw_b[:12] == (b'\x00' * 8) + b'\xff\xff\x00\x00':
+            embedded_v4 = str(ipaddress.IPv4Address(raw_b[12:16]))
+            return _is_blocked_worker_ip(embedded_v4, 0)
+
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+
+    for net in _build_self_networks():
+        if ip_obj.version == net.version and ip_obj in net:
+            return True
+    return False
+
+
+def install_ssrf_socket_guard():
+    """Application-layer defense-in-depth complementing the container UID-1000 kernel egress filter."""
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def guarded_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        h_str = host.decode('utf-8', 'ignore') if isinstance(host, bytes) else str(host or '')
+        h_low = h_str.strip().lower().rstrip('.')
+        if h_low in ('localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback', 'metadata.google.internal', 'metadata'):
+            if str(port) != '4416':
+                raise socket.gaierror(socket.EAI_FAIL, 'Blocked internal hostname')
+        results = orig_getaddrinfo(host, port, family, type, proto, flags)
+        for entry in results:
+            sockaddr = entry[4]
+            addr = sockaddr[0] if sockaddr else ''
+            if _is_blocked_worker_ip(addr, port):
+                raise socket.gaierror(socket.EAI_FAIL, 'Blocked non-public address')
+        return results
+
+    socket.getaddrinfo = guarded_getaddrinfo
+
+
 def pick_source_address(prefix_str=None):
     """Pick a random IPv6 address from IPV6_ROTATE_PREFIX (e.g. a routed /64).
 
@@ -460,6 +557,7 @@ def run_extract_info(cmd):
 
 
 def main():
+    install_ssrf_socket_guard()
     emit({'type': 'ready'})
     for line in sys.stdin:
         line = line.strip()

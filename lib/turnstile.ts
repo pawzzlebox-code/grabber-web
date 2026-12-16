@@ -9,6 +9,7 @@
 
 import crypto from 'crypto'
 import type { NextRequest } from 'next/server'
+import { isTrustedTwitterCdnUrl } from './twitter-fast.ts'
 
 export const TURNSTILE_COOKIE_NAME = 'grabber_verified'
 const SESSION_TTL_SEC = parseInt(process.env.TURNSTILE_SESSION_TTL_SEC || '1800', 10) // 30 min
@@ -87,7 +88,8 @@ const STREAM_TOKEN_TTL_SEC = 1800 // 30 min
 
 /**
  * Mint an HMAC-signed token authorizing `/api/stream` to proxy a specific
- * `directUrl` (prevents open-proxy abuse while enabling zero-disk CDN fallback).
+ * `video.twimg.com` / `*.twimg.com` `directUrl` (prevents open-proxy & third-party
+ * origin signing abuse while enabling zero-disk X CDN fallback).
  */
 export function mintStreamToken(
   directUrl: string,
@@ -95,6 +97,7 @@ export function mintStreamToken(
   ttlSec = STREAM_TOKEN_TTL_SEC,
 ): string {
   const cleanUrl = (directUrl || '').trim()
+  if (!isTrustedTwitterCdnUrl(cleanUrl)) return ''
   const exp = nowSec + Math.max(60, ttlSec)
   const sig = signPayload(`stream:${exp}:${cleanUrl}`)
   return `${exp}.${sig}`
@@ -106,6 +109,8 @@ export function verifyStreamToken(
   nowSec = Math.floor(Date.now() / 1000),
 ): boolean {
   if (!token || !directUrl) return false
+  const cleanUrl = directUrl.trim()
+  if (!isTrustedTwitterCdnUrl(cleanUrl)) return false
   const dot = token.indexOf('.')
   if (dot <= 0 || dot === token.length - 1) return false
   const expStr = token.slice(0, dot)
@@ -113,7 +118,7 @@ export function verifyStreamToken(
   const exp = parseInt(expStr, 10)
   if (!Number.isFinite(exp) || exp <= nowSec) return false
 
-  const expectedSig = signPayload(`stream:${expStr}:${directUrl.trim()}`)
+  const expectedSig = signPayload(`stream:${expStr}:${cleanUrl}`)
   const a = Buffer.from(sig, 'utf-8')
   const b = Buffer.from(expectedSig, 'utf-8')
   if (a.length !== b.length) return false

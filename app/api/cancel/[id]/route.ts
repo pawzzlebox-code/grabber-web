@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { cancelDownload } from '@/lib/downloads'
-import { corsHeadersFor, isAllowedOrigin, sanitizePublicError } from '@/lib/security'
+import { corsHeadersFor, isAllowedOrigin, isUuidV4, sanitizePublicError } from '@/lib/security'
 import { cancelLimiter, clientIpFrom } from '@/lib/rate-limit'
 
 export const dynamic = 'force-dynamic'
@@ -14,7 +14,10 @@ export async function OPTIONS(req: NextRequest) {
 }
 
 // Cancel an in-flight download (rate-limited per IP to prevent worker-kill spam — BUG-09).
-export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
   const origin = req.headers.get('origin')
   if (!isAllowedOrigin(origin)) {
     return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
@@ -29,8 +32,13 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     )
   }
 
+  const { id } = await params
+  if (!isUuidV4(id)) {
+    return NextResponse.json({ error: 'Invalid job ID.' }, { status: 400, headers })
+  }
+
   try {
-    cancelDownload(params.id)
+    cancelDownload(id)
     return NextResponse.json({ ok: true }, { headers })
   } catch (err: any) {
     return NextResponse.json({ error: sanitizePublicError(err) }, { status: 500, headers })

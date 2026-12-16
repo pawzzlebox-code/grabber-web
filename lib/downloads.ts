@@ -3,7 +3,7 @@ import path from 'path'
 import fs from 'fs'
 import os from 'os'
 import { dispatchDownload, dispatchExtractInfo, QueueFullError } from './ytdlp-pool'
-import { sanitizePublicError } from './security'
+import { isContainedRegularFile, isUuidV4, sanitizePublicError } from './security'
 import { BoundedCache } from './cache'
 import { canonicalizeCacheUrl } from './url-canonical'
 import { ipConcurrency, pickFallbackProxy, redactProxyUrl } from './rate-limit'
@@ -11,6 +11,7 @@ import { analytics } from './analytics'
 import { mintStreamToken } from './turnstile'
 import {
   displayHeight,
+  isTrustedTwitterCdnUrl,
   parseSyndicationTweetPayload,
   parseVariantDimensions,
 } from './twitter-fast'
@@ -135,10 +136,13 @@ function freeDiskBytes(): number | null {
   return null
 }
 
+export { TEMP_DIR }
+
 // Delete every file belonging to a job. yt-dlp names all of a job's outputs
 // (final file + .fNNN fragments + .part + .temp.* leftovers) with the job id
 // prefix, so a prefix sweep catches partial/interrupted downloads too.
 function cleanupJobFiles(id: string) {
+  if (!isUuidV4(id)) return
   try {
     if (!fs.existsSync(TEMP_DIR)) return
     for (const name of fs.readdirSync(TEMP_DIR)) {
@@ -414,11 +418,15 @@ function attachStreamTokens(videos: VideoInfo[]): VideoInfo[] {
   const nowSec = Math.floor(Date.now() / 1000)
   return videos.map((v) => ({
     ...v,
-    formats: v.formats.map((f) =>
-      f.directUrl
-        ? { ...f, streamToken: mintStreamToken(f.directUrl, nowSec) }
-        : f,
-    ),
+    formats: v.formats.map((f) => {
+      if (!f.directUrl) return f
+      if (!isTrustedTwitterCdnUrl(f.directUrl)) {
+        const { directUrl: _dropped, streamToken: _tok, ...safeFmt } = f
+        return safeFmt
+      }
+      const tok = mintStreamToken(f.directUrl, nowSec)
+      return tok ? { ...f, streamToken: tok } : f
+    }),
   }))
 }
 
@@ -491,7 +499,7 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
         : (Array.isArray(m.formats) ? m.formats : [])
 
       const mp4s = rawVariants
-        .filter((v) => v && typeof v.url === 'string' && (v.content_type === 'video/mp4' || v.container === 'mp4'))
+        .filter((v) => v && isTrustedTwitterCdnUrl(v.url) && (v.content_type === 'video/mp4' || v.container === 'mp4'))
         .map((v) => {
           const parsed = parseVariantDimensions(v.url)
           const minorDim = parsed.minorDim || fbMinor
@@ -505,7 +513,7 @@ async function tryFxTwitterInfo(tweetId: string, url: string): Promise<VideoInfo
         })
         .sort((a, b) => (b.minorDim - a.minorDim) || (b.bitrate - a.bitrate))
 
-      if (mp4s.length === 0 && typeof m.url === 'string') {
+      if (mp4s.length === 0 && isTrustedTwitterCdnUrl(m.url)) {
         const parsed = parseVariantDimensions(m.url)
         const minorDim = parsed.minorDim || fbMinor
         const rawHeight = parsed.rawHeight || fbH || minorDim
@@ -656,7 +664,7 @@ function buildFormats(json: any, twitter: boolean): VideoInfo['formats'] {
   // `b[...]` selector would have picked.
   if (twitter) {
     const progressive = (json.formats || [])
-      .filter((f: any) => f.protocol === 'https' && f.height && f.url)
+      .filter((f: any) => f.protocol === 'https' && f.height && isTrustedTwitterCdnUrl(f.url))
       .sort((a: any, b: any) => (minorOf(b) - minorOf(a)) || ((b.height || 0) - (a.height || 0)))
     for (const fmt of formats) {
       const match = fmt.best
@@ -874,6 +882,7 @@ function probeVideoCodec(filePath: string): Promise<string> {
   return new Promise((resolve) => {
     const proc = spawn('ffprobe', [
       '-v', 'error',
+      '-protocol_whitelist', 'file,pipe',
       '-select_streams', 'v:0',
       '-show_entries', 'stream=codec_name',
       '-of', 'csv=p=0',
@@ -922,6 +931,7 @@ async function transcodeIfNotIosCompat(job: DownloadJob, onComplete: () => void)
 
   const outputPath = inputPath.replace(/\.[^.]+$/, '_h264.mp4')
   const args = [
+    '-protocol_whitelist', 'file,pipe',
     '-i', inputPath,
     // setsar=1 normalizes the pixel aspect ratio so iOS Photos doesn't
     // reject the file (Twitter ships SAR like 1:2 or 5:4 which iOS hates).
@@ -1021,7 +1031,7 @@ async function convertToVertical(job: DownloadJob, onComplete: () => void): Prom
   log(`File exists: ${fs.existsSync(inputPath)}`)
 
   const probe = spawn('ffprobe', [
-    '-v', 'error', '-select_streams', 'v:0',
+    '-v', 'error', '-protocol_whitelist', 'file,pipe', '-select_streams', 'v:0',
     '-show_entries', 'stream=width,height',
     '-of', 'csv=p=0', inputPath,
   ])
@@ -1077,6 +1087,7 @@ async function convertToVertical(job: DownloadJob, onComplete: () => void): Prom
     log(`Output: ${outputPath}`)
 
     const ffmpegArgs = [
+      '-protocol_whitelist', 'file,pipe',
       '-i', inputPath,
       '-vf', vf,
       // superfast preset — ~2x faster than veryfast on the tiny droplet, still
@@ -1146,6 +1157,9 @@ async function convertToVertical(job: DownloadJob, onComplete: () => void): Prom
 // API keys/quota. Subtitle burning is handled client-side (BYO .srt upload or
 // local WebCodecs pipeline).
 export function startDownload(id: string, url: string, formatId?: string, title?: string, thumbnail?: string, playlistIndex?: number, verticalPad?: boolean, duration?: number, _burnSubtitles?: boolean, instantMode?: boolean, referer?: string): DownloadJob {
+  if (!isUuidV4(id)) {
+    throw new Error('Invalid download job ID.')
+  }
   // Enforce disk watermark budget BEFORE registering a new job (BUG-07).
   // Evicts delivered/finished jobs first; rejects with 503 if active jobs alone fill disk.
   if (!enforceDiskBudget()) {
@@ -1284,12 +1298,13 @@ export function startDownload(id: string, url: string, formatId?: string, title?
             if (job.stallTimer === stallTimer) job.stallTimer = undefined
             if (job.cancelled) return
             job.cancel = undefined
-            if (!filepath) {
+            if (!filepath || !isContainedRegularFile(filepath, TEMP_DIR)) {
               job.status = 'error'
               job.finishedAt = Date.now()
               job.error = 'No file returned by extractor.'
               ipConcurrency.release(id)
               notify(job, { type: 'error', message: job.error })
+              cleanupJobFiles(id)
               return
             }
             try {

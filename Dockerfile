@@ -23,7 +23,10 @@ ENV NEXT_PUBLIC_DMCA_EMAIL=${NEXT_PUBLIC_DMCA_EMAIL}
 
 RUN npm run build
 
-# Stage 3: Production runtime — OS tools cached, Next.js build copied, and
+# Stage 3: Pinned official Deno binary (eliminates unverified curl | sh in build)
+FROM denoland/deno:bin-2.2.4 AS deno_bin
+
+# Stage 4: Production runtime — OS tools cached, Next.js build copied, and
 # Python extractors placed in a final cache-bustable layer so daily cron runs
 # upgrade yt-dlp/gallery-dl in ~6s without rebuilding Next.js.
 FROM node:20-bookworm-slim AS runner
@@ -31,10 +34,10 @@ WORKDIR /app
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      python3 python3-pip ffmpeg iproute2 ca-certificates curl unzip && \
-    curl -fsSL https://deno.land/install.sh | sh && \
-    mv /root/.deno/bin/deno /usr/local/bin/deno && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* /root/.deno
+      python3 python3-pip ffmpeg iproute2 iptables ca-certificates curl && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+COPY --from=deno_bin /deno /usr/local/bin/deno
 
 ENV NODE_ENV=production
 ENV PYTHONUTF8=1
@@ -57,8 +60,8 @@ RUN echo "extractors:${EXTRACTOR_CACHE_BUST}" >/dev/null && \
       yt-dlp yt-dlp-ejs curl_cffi gallery-dl bgutil-ytdlp-pot-provider
 
 # Default to non-root `node`; when Compose runs grabber-entrypoint.sh as root to
-# program the container's local IPv6 /65 AnyIP route, setpriv drops to `node`
-# and strips all capabilities permanently before starting `node server.js`.
+# program the container's local IPv6 /65 AnyIP route and UID-1000 egress firewall,
+# setpriv drops to `node` with `--no-new-privs` and strips all capabilities permanently.
 USER node
 
 EXPOSE 3000

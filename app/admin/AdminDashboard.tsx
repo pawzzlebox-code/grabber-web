@@ -99,6 +99,10 @@ function fmtAge(ts: number): string {
   return `${Math.floor(diff / 86400)}d ago`
 }
 
+function isSafeHttpUrl(raw?: string): raw is string {
+  return typeof raw === 'string' && /^https?:\/\//i.test(raw.trim())
+}
+
 const SITE_LABELS: Record<PlatformKey, string> = {
   youtube: 'YouTube',
   x: 'X / Twitter',
@@ -108,13 +112,7 @@ const SITE_LABELS: Record<PlatformKey, string> = {
 }
 
 export default function AdminDashboard() {
-  const [authChecked, setAuthChecked] = useState(false)
-  const [configured, setConfigured] = useState(true)
-  const [authed, setAuthed] = useState(false)
-  const [secret, setSecret] = useState('')
-  const [authErr, setAuthErr] = useState('')
-  const [signingIn, setSigningIn] = useState(false)
-
+  const [authed, setAuthed] = useState(true)
   const [data, setData] = useState<AdminStatsPayload | null>(null)
   const [windowKey, setWindowKey] = useState<WindowKey>('today')
   const [reportFilter, setReportFilter] = useState<'open' | 'all'>('open')
@@ -127,9 +125,10 @@ export default function AdminDashboard() {
   const loadStats = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await fetch('/api/admin/stats', { cache: 'no-store' })
+      const res = await fetch('/api/admin/stats', { cache: 'no-store', credentials: 'same-origin' })
       if (res.status === 401) {
         setAuthed(false)
+        window.location.reload()
         return
       }
       if (!res.ok) return
@@ -142,49 +141,17 @@ export default function AdminDashboard() {
   }, [maintDirty])
 
   useEffect(() => {
-    fetch('/api/admin/auth', { cache: 'no-store' })
-      .then(r => r.json())
-      .then((d) => {
-        setConfigured(Boolean(d.configured))
-        setAuthed(Boolean(d.authenticated))
-      })
-      .catch(() => {})
-      .finally(() => setAuthChecked(true))
-  }, [])
-
-  useEffect(() => {
     if (!authed) return
     loadStats()
     const timer = setInterval(loadStats, 15_000)
     return () => clearInterval(timer)
   }, [authed, loadStats])
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setSigningIn(true)
-    setAuthErr('')
-    try {
-      const res = await fetch('/api/admin/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ secret }),
-      })
-      const body = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        setAuthErr(body.error || 'Sign in failed.')
-        return
-      }
-      setSecret('')
-      setAuthed(true)
-    } finally {
-      setSigningIn(false)
-    }
-  }
-
   const handleLogout = async () => {
-    await fetch('/api/admin/auth', { method: 'DELETE' }).catch(() => {})
+    await fetch('/api/admin/auth', { method: 'DELETE', credentials: 'same-origin' }).catch(() => {})
     setAuthed(false)
     setData(null)
+    window.location.reload()
   }
 
   const flashNote = (msg: string) => {
@@ -222,60 +189,8 @@ export default function AdminDashboard() {
     if (res.ok) loadStats()
   }
 
-  if (!authChecked) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-4">
-        <div className="panel px-6 py-4 text-xs text-text-secondary">Loading admin…</div>
-      </div>
-    )
-  }
-
   if (!authed) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-4">
-        <div className="app-shell w-full max-w-sm p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <Shield size={18} className="text-white" />
-            <h1 className="pixel-head text-sm font-bold uppercase tracking-[0.2em]">Grabber Admin</h1>
-          </div>
-
-          {!configured ? (
-            <div className="panel p-4 text-xs text-text-primary space-y-2">
-              <p className="font-semibold text-danger">Admin panel is disabled.</p>
-              <p className="text-text-muted">
-                Set <code className="font-mono">ADMIN_SECRET</code> (at least 8 characters) in <code className="font-mono">.env.public</code> and restart the server to enable it.
-              </p>
-            </div>
-          ) : (
-            <form onSubmit={handleLogin} className="panel p-4 space-y-3">
-              <label className="block space-y-1.5">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-text-muted">Admin Secret</span>
-                <input
-                  type="password"
-                  value={secret}
-                  onChange={(e) => setSecret(e.target.value)}
-                  placeholder="Enter ADMIN_SECRET"
-                  autoFocus
-                  className="w-full h-10 px-3 text-xs inset-field focus:outline-none font-mono"
-                />
-              </label>
-              {authErr && (
-                <p className="text-xs font-semibold text-danger flex items-center gap-1.5">
-                  <AlertCircle size={14} /> {authErr}
-                </p>
-              )}
-              <button
-                type="submit"
-                disabled={!secret.trim() || signingIn}
-                className="w-full h-10 raised text-xs font-bold uppercase tracking-wider"
-              >
-                {signingIn ? 'Checking…' : 'Unlock Dashboard'}
-              </button>
-            </form>
-          )}
-        </div>
-      </div>
-    )
+    return null
   }
 
   const bucket = data?.analytics[windowKey]
@@ -503,7 +418,11 @@ export default function AdminDashboard() {
                     </div>
                     {item.url && (
                       <p className="text-[11px] font-mono text-accent truncate">
-                        <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline">{item.url}</a>
+                        {isSafeHttpUrl(item.url) ? (
+                          <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline">{item.url}</a>
+                        ) : (
+                          <span>{item.url}</span>
+                        )}
                       </p>
                     )}
                     {item.detail && (
@@ -588,7 +507,11 @@ export default function AdminDashboard() {
                     <p className="text-text-primary whitespace-pre-wrap break-words">{r.note}</p>
                     {r.url && (
                       <p className="text-[11px] font-mono text-accent truncate">
-                        <a href={r.url} target="_blank" rel="noopener noreferrer" className="hover:underline">{r.url}</a>
+                        {isSafeHttpUrl(r.url) ? (
+                          <a href={r.url} target="_blank" rel="noopener noreferrer" className="hover:underline">{r.url}</a>
+                        ) : (
+                          <span>{r.url}</span>
+                        )}
                       </p>
                     )}
                     {r.errorText && (

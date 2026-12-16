@@ -1,19 +1,22 @@
-// Disk-free, HMAC-authenticated streaming proxy for progressive media URLs
+// Disk-free, HMAC-authenticated streaming proxy for X / Twitter progressive MP4s
 // whose CDN blocks browser CORS or gets throttled over ISP IPv4 DPI.
-// Streams bytes straight from upstream to the client without touching server
-// disk; `fetchValidatedMediaStream` validates hop 0 and every redirect hop against SSRF.
+// Streams bytes straight from upstream to the client without touching server disk;
+// `fetchValidatedMediaStream` pins verified DNS IPs at socket-connect time, blocks
+// active MIME types (image/svg+xml, html, xml), and caps total streamed bytes.
 
 import { NextRequest, NextResponse } from 'next/server'
 import {
   corsHeadersFor,
   isAllowedOrigin,
+  MEDIA_RESPONSE_SECURITY_HEADERS,
+  sanitizeMediaDownloadFilename,
   sanitizePublicError,
-  validateOptionalReferer,
   validatePublicUrl,
 } from '@/lib/security'
 import { fetchValidatedMediaStream, StreamProxyError } from '@/lib/stream-proxy'
 import { clientIpFrom, streamLimiter } from '@/lib/rate-limit'
 import { verifyStreamToken } from '@/lib/turnstile'
+import { isTrustedTwitterCdnUrl } from '@/lib/twitter-fast'
 
 export const dynamic = 'force-dynamic'
 
@@ -36,10 +39,17 @@ export async function GET(req: NextRequest) {
   const streamToken = req.nextUrl.searchParams.get('token')
 
   // Syntactic URL check only here (0 DNS calls) — `fetchValidatedMediaStream`
-  // performs full DNS + private-IP SSRF validation on hop 0 and every redirect hop.
+  // performs full DNS + private-IP SSRF validation and socket-level IP pinning.
   const syntaxUrl = await validatePublicUrl(rawUrl, { resolveDns: false })
   if (!syntaxUrl.ok) {
     return NextResponse.json({ error: syntaxUrl.error }, { status: 400, headers: cors })
+  }
+
+  if (!isTrustedTwitterCdnUrl(syntaxUrl.url)) {
+    return NextResponse.json(
+      { error: 'Untrusted stream host.' },
+      { status: 403, headers: cors },
+    )
   }
 
   if (
@@ -60,19 +70,12 @@ export async function GET(req: NextRequest) {
     )
   }
 
-  const checkedRef = await validateOptionalReferer(req.nextUrl.searchParams.get('referer'))
-  if (!checkedRef.ok) {
-    return NextResponse.json({ error: checkedRef.error }, { status: 400, headers: cors })
-  }
-
-  const rawName = (req.nextUrl.searchParams.get('filename') || 'video.mp4').slice(0, 180)
-  const asciiName = rawName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_')
+  const { safeName, asciiName } = sanitizeMediaDownloadFilename(req.nextUrl.searchParams.get('filename'))
   const inline = req.nextUrl.searchParams.get('inline') === '1'
 
   try {
     const { response } = await fetchValidatedMediaStream({
       url: syntaxUrl.url,
-      referer: checkedRef.referer,
       range: req.headers.get('range'),
       signal: req.signal,
     })
@@ -81,8 +84,9 @@ export async function GET(req: NextRequest) {
       'Content-Type': response.headers.get('content-type') || 'application/octet-stream',
       'Content-Disposition': inline
         ? 'inline'
-        : `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(rawName)}`,
+        : `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
       'Cache-Control': 'no-store',
+      ...MEDIA_RESPONSE_SECURITY_HEADERS,
       ...cors,
     }
     for (const h of ['content-length', 'content-range', 'accept-ranges']) {

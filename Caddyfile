@@ -1,9 +1,29 @@
+{
+  admin off
+  servers {
+    trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+    client_ip_headers Cf-Connecting-Ip
+  }
+}
+
 {$PUBLIC_DOMAIN:downloadanyvideo.click} {
+  tls {
+    client_auth {
+      mode {$CADDY_ORIGIN_PULL_MODE:verify_if_given}
+      trust_pool file {
+        pem_file /etc/caddy/certs/cloudflare-origin-pull-ca.pem
+      }
+    }
+  }
+
   encode zstd gzip
 
-  # Never expose internal loopback endpoints externally
+  # Never expose internal loopback endpoints or unused Next.js image optimizer externally
   @internal path /api/internal/*
   respond @internal 404
+
+  @nextImage path /_next/image*
+  respond @nextImage 404
 
   # Cap request bodies (public API only accepts small JSON payloads)
   request_body {
@@ -11,15 +31,27 @@
   }
 
   header {
-    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
     X-Content-Type-Options "nosniff"
     X-Frame-Options "DENY"
     Referrer-Policy "strict-origin-when-cross-origin"
     Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    Cross-Origin-Opener-Policy "same-origin"
+    Cross-Origin-Resource-Policy "same-origin"
+    X-Permitted-Cross-Domain-Policies "none"
+    Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' blob: https://video.twimg.com https://*.twimg.com; connect-src 'self' https://video.twimg.com https://*.twimg.com https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     -Server
     defer
     -X-Powered-By
+    -Via
+    -X-Nextjs-Cache
+    -X-Nextjs-Prerender
+    -X-Nextjs-Stale-Time
   }
+
+  # Never cache /admin or /api/admin/* at any edge or browser
+  @adminPaths path /admin /admin/* /api/admin/*
+  header @adminPaths >Cache-Control "private, no-store"
 
   # Never allow Next.js App Router RSC flight payloads to carry 1-year static
   # s-maxage headers (prevents edge cache poisoning under any proxy rule).
@@ -43,5 +75,8 @@
 
   reverse_proxy web:3000 {
     flush_interval -1
+    header_up Cf-Connecting-Ip {client_ip}
+    header_up X-Real-Ip {client_ip}
+    header_up -Forwarded
   }
 }

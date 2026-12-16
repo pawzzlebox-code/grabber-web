@@ -168,11 +168,43 @@ function normalizeErrorReason(raw?: string): string {
   if (/private|login|sign in|authentication/.test(lower)) return 'Private / login required'
   if (/geo.?restrict|country/.test(lower)) return 'Geo-restricted'
   if (/live stream/.test(lower)) return 'Live stream unsupported'
-  if (/duration|filesize|exceeds|too large/.test(lower)) return 'Over size/duration limit'
+  if (/duration|filesize|maximum size|exceeds|too large/.test(lower)) return 'Over size/duration limit'
   if (/stall|timed out|timeout/.test(lower)) return 'Timed out / stalled'
-  if (/unavailable|removed|404/.test(lower)) return 'Unavailable / removed'
-  if (/unsupported url/.test(lower)) return 'Unsupported URL'
-  return raw.slice(0, 48).trim() || 'Other error'
+  if (/unavailable|removed|does not exist|404|410/.test(lower)) return 'Unavailable / removed'
+  if (/unsupported url|url is not supported|channel and playlist|no video could be found|no downloadable media/.test(lower)) return 'Unsupported URL'
+  return raw.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 48).trim() || 'Other error'
+}
+
+/**
+ * Returns true when an error reflects user/content eligibility (e.g. deleted 404,
+ * private post, live stream, channel URL, over 45-min cap) rather than an extractor,
+ * PO-token, or upstream rate-limit outage — preventing user 404 links from poisoning
+ * public `/api/status` into `"degraded"` (HIGH-05).
+ */
+export function isUserContentRejection(raw?: string): boolean {
+  if (!raw) return false
+  const lower = raw.toLowerCase().trim()
+  if (lower === 'cancelled') return true
+  return (
+    /unavailable|has been removed|does not exist|\b404\b|\b410\b|suspended/.test(lower) ||
+    /private|requires a login|login required|requires authentication|members-only|age.?restricted|protected/.test(lower) ||
+    /geo.?restrict|not available in your country|withheld/.test(lower) ||
+    /url is not supported|unsupported url|channel and playlist|no video could be found|no downloadable media found/.test(lower) ||
+    /live streams? are not supported/.test(lower) ||
+    /duration limit|maximum size limit|max-filesize|exceeds the \d+-minute|too large/.test(lower)
+  )
+}
+
+function sanitizeLoadedErrorReasons(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k] = Math.floor(v)
+    }
+  }
+  return out
 }
 
 export class AnalyticsStore {
@@ -201,7 +233,7 @@ export class AnalyticsStore {
       }
       return {
         days: parsed?.days && typeof parsed.days === 'object' ? parsed.days : {},
-        errorReasons: parsed?.errorReasons && typeof parsed.errorReasons === 'object' ? parsed.errorReasons : {},
+        errorReasons: sanitizeLoadedErrorReasons(parsed?.errorReasons),
         recentOutcomes,
         reports: Array.isArray(parsed?.reports) ? parsed.reports.slice(0, MAX_BUG_REPORTS) : [],
         activity: Array.isArray(parsed?.activity) ? parsed.activity.slice(0, MAX_ACTIVITY_LOG) : [],
@@ -275,10 +307,10 @@ export class AnalyticsStore {
       stage: input.stage,
       platform: classifyPlatform(input.url),
       ok: input.ok,
-      url: input.url ? input.url.trim().slice(0, 400) : undefined,
-      detail: input.detail ? input.detail.trim().slice(0, 240) : undefined,
+      url: input.url ? input.url.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 400) : undefined,
+      detail: input.detail ? input.detail.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 240) : undefined,
       ms: typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 ? Math.round(input.ms) : undefined,
-      device: input.device ? input.device.trim().slice(0, 48) : undefined,
+      device: input.device ? input.device.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 48) : undefined,
     }
     this.state.activity.unshift(entry)
     if (this.state.activity.length > MAX_ACTIVITY_LOG) {
@@ -317,11 +349,20 @@ export class AnalyticsStore {
       this.state.recentOutcomes[site] = []
     }
     if (kind === 'error') {
-      b.bySite[site].err++
-      this.state.recentOutcomes[site].push(false)
+      const contentRejection = isUserContentRejection(opts?.errorReason)
+      if (!contentRejection) {
+        b.bySite[site].err++
+        this.state.recentOutcomes[site].push(false)
+      }
       const key = normalizeErrorReason(opts?.errorReason)
-      this.state.errorReasons[key] = (this.state.errorReasons[key] || 0) + 1
-      const entries = Object.entries(this.state.errorReasons).sort((a, b2) => b2[1] - a[1]).slice(0, MAX_ERROR_BUCKETS)
+      if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+        const prev = Object.hasOwn(this.state.errorReasons, key) ? this.state.errorReasons[key] : 0
+        this.state.errorReasons[key] = prev + 1
+      }
+      const entries = Object.entries(this.state.errorReasons)
+        .filter(([, count]) => typeof count === 'number' && Number.isFinite(count))
+        .sort((a, b2) => b2[1] - a[1])
+        .slice(0, MAX_ERROR_BUCKETS)
       this.state.errorReasons = Object.fromEntries(entries)
     } else {
       if (kind === 'download' || kind === 'direct' || kind === 'photo') {
@@ -365,17 +406,29 @@ export class AnalyticsStore {
       createdAt: Date.now(),
       status: 'open',
       kind: input.kind === 'feature' ? 'feature' : 'bug',
-      category: input.category ? input.category.trim().slice(0, 60) : undefined,
-      note: input.note.trim().slice(0, 1000),
-      url: input.url ? input.url.trim().slice(0, 500) : undefined,
-      errorText: input.errorText ? input.errorText.trim().slice(0, 300) : undefined,
-      platform: input.platform ? input.platform.trim().slice(0, 80) : undefined,
+      category: input.category ? input.category.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 60) : undefined,
+      note: input.note.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim().slice(0, 1000),
+      url: input.url ? input.url.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 500) : undefined,
+      errorText: input.errorText ? input.errorText.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 300) : undefined,
+      platform: input.platform ? input.platform.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) : undefined,
       webCodecs: typeof input.webCodecs === 'boolean' ? input.webCodecs : undefined,
-      userAgent: input.userAgent ? input.userAgent.trim().slice(0, 220) : undefined,
+      userAgent: input.userAgent ? input.userAgent.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 220) : undefined,
     }
     this.state.reports.unshift(report)
-    if (this.state.reports.length > MAX_BUG_REPORTS) {
-      this.state.reports.length = MAX_BUG_REPORTS
+    while (this.state.reports.length > MAX_BUG_REPORTS) {
+      // Evict oldest resolved report first so spam cannot wipe open bug reports (HIGH-05)
+      let resolvedIdx = -1
+      for (let i = this.state.reports.length - 1; i >= 0; i--) {
+        if (this.state.reports[i].status === 'resolved') {
+          resolvedIdx = i
+          break
+        }
+      }
+      if (resolvedIdx !== -1) {
+        this.state.reports.splice(resolvedIdx, 1)
+      } else {
+        this.state.reports.pop()
+      }
     }
     this.scheduleSave(true)
     return report

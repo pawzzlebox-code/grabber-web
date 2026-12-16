@@ -3,6 +3,13 @@
 import { useState } from 'react'
 import { Bug, Sparkles, X, Check, AlertCircle } from 'lucide-react'
 import { checkFeedbackRespectful } from '@/lib/moderation'
+import {
+  TurnstileChallengeError,
+  ensureTurnstileSession,
+  observeTurnstileResponse,
+  releaseTurnstileAttempt,
+  resetTurnstileSession,
+} from '@/lib/turnstile-client'
 
 interface BugReportModalProps {
   initialKind?: 'bug' | 'feature'
@@ -87,19 +94,42 @@ export default function BugReportModal({
     setSending(true)
     setErr('')
     try {
-      const res = await fetch('/api/report', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind,
-          category: category || undefined,
-          note: note.trim(),
-          url: kind === 'bug' ? (reportUrl.trim() || undefined) : undefined,
-          errorText: kind === 'bug' ? (initialError || undefined) : undefined,
-          platform: detectPlatformLabel(),
-          webCodecs: webCodecsSupported,
-        }),
+      const payload = JSON.stringify({
+        kind,
+        category: category || undefined,
+        note: note.trim(),
+        url: kind === 'bug' ? (reportUrl.trim() || undefined) : undefined,
+        errorText: kind === 'bug' ? (initialError || undefined) : undefined,
+        platform: detectPlatformLabel(),
+        webCodecs: webCodecsSupported,
       })
+
+      let turnstileToken = await ensureTurnstileSession()
+      const postReport = async (tok: string | null) => {
+        const hdrs: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (tok) hdrs['x-turnstile-token'] = tok
+        try {
+          return await fetch('/api/report', {
+            method: 'POST',
+            headers: hdrs,
+            credentials: 'same-origin',
+            body: payload,
+          })
+        } catch (e) {
+          releaseTurnstileAttempt()
+          throw e
+        }
+      }
+
+      let res = await postReport(turnstileToken)
+      observeTurnstileResponse(res)
+      if (res.status === 403) {
+        resetTurnstileSession()
+        turnstileToken = await ensureTurnstileSession()
+        res = await postReport(turnstileToken)
+        observeTurnstileResponse(res)
+      }
+
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
         setErr(data.error || 'Could not send feedback. Please try again.')
@@ -107,8 +137,12 @@ export default function BugReportModal({
       }
       setSent(true)
       setTimeout(onClose, 1500)
-    } catch {
-      setErr('Network error — could not send feedback.')
+    } catch (e: any) {
+      if (e instanceof TurnstileChallengeError) {
+        setErr(e.message)
+      } else {
+        setErr('Network error — could not send feedback.')
+      }
     } finally {
       setSending(false)
     }

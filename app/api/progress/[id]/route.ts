@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getDownload } from '@/lib/downloads'
-import { corsHeadersFor, isAllowedOrigin, sanitizePublicError } from '@/lib/security'
+import { corsHeadersFor, isAllowedOrigin, isUuidV4, sanitizePublicError } from '@/lib/security'
 import fs from 'fs'
 
 export const dynamic = 'force-dynamic'
@@ -15,14 +15,22 @@ export async function OPTIONS(req: NextRequest) {
 
 // Polling endpoint — returns sanitized job state as plain JSON.
 // Never exposes raw server command logs, internal paths, or tracebacks.
-export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
+export async function GET(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
   const origin = req.headers.get('origin')
   if (!isAllowedOrigin(origin)) {
     return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
   }
   const headers = { 'Cache-Control': 'no-store', ...corsHeadersFor(origin, 'GET, OPTIONS') }
 
-  const job = getDownload(params.id)
+  const { id } = await params
+  if (!isUuidV4(id)) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers })
+  }
+
+  const job = getDownload(id)
   if (!job) {
     return NextResponse.json({ error: 'Not found' }, { status: 404, headers })
   }
