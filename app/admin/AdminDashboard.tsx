@@ -20,6 +20,8 @@ interface BugReport {
   id: string
   createdAt: number
   status: 'open' | 'resolved'
+  kind?: 'bug' | 'feature'
+  category?: string
   note: string
   url?: string
   errorText?: string
@@ -418,11 +420,11 @@ export default function AdminDashboard() {
             </section>
           </div>
 
-          {/* Bug Reports Inbox */}
+          {/* Feedback & Bug Reports Inbox */}
           <section className="panel p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-bold uppercase tracking-wider text-text-primary flex items-center gap-1.5">
-                <Bug size={14} /> Bug Reports ({data?.analytics.openReports ?? 0} open / {data?.analytics.totalReports ?? 0} total)
+                <Bug size={14} /> Feedback &amp; Bugs ({data?.analytics.openReports ?? 0} open / {data?.analytics.totalReports ?? 0} total)
               </h2>
               <div className="flex gap-1">
                 <button
@@ -453,9 +455,17 @@ export default function AdminDashboard() {
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-text-muted">
+                        <span className={`px-1.5 py-0.5 font-bold uppercase ${r.kind === 'feature' ? 'bg-accent/20 text-accent' : 'bg-danger/15 text-danger'}`}>
+                          {r.kind === 'feature' ? 'idea' : 'bug'}
+                        </span>
                         <span className={`px-1.5 py-0.5 font-bold uppercase ${r.status === 'open' ? 'bg-danger/20 text-danger' : 'bg-success/20 text-success'}`}>
                           {r.status}
                         </span>
+                        {r.category && (
+                          <span className="px-1.5 py-0.5 bg-surface border border-subtle text-text-primary font-semibold">
+                            {r.category}
+                          </span>
+                        )}
                         <span>{fmtAge(r.createdAt)}</span>
                         {r.platform && <span>· {r.platform}</span>}
                         {typeof r.webCodecs === 'boolean' && <span>· WebCodecs:{r.webCodecs ? 'yes' : 'no'}</span>}

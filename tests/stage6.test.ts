@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AnalyticsStore, classifyPlatform } from '../lib/analytics.ts'
+import { checkFeedbackRespectful } from '../lib/moderation.ts'
 import {
   ADMIN_COOKIE_NAME,
   isAdminConfigured,
@@ -100,13 +101,41 @@ test('Admin Auth: disabled when unset, timing-safe secret check, HMAC cookie ver
   }
 })
 
-test('UX & Growth: GrabberApp supports ?url= auto-fetch, iOS Home Screen tip, and zero-friction bug reports', () => {
+test('UX & Growth: GrabberApp supports ?url= auto-fetch, live status check, iOS Home Screen tip, and feedback modal', () => {
   const appSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf-8')
   assert.match(appSrc, /params\.get\('url'\)/)
   assert.match(appSrc, /Add to Home Screen/)
   assert.match(appSrc, /BugReportModal/)
-  assert.match(appSrc, /Report bug/)
+  assert.match(appSrc, /Ideas &amp; Bugs/)
+  assert.match(appSrc, /\/api\/status/)
+  assert.doesNotMatch(appSrc, /No ads/i)
 
   const adminPageSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/page.tsx'), 'utf-8')
   assert.match(adminPageSrc, /index:\s*false/)
+})
+
+test('Moderation: checkFeedbackRespectful blocks profanity, obfuscation, hostility, and allows normal bug/feature notes', () => {
+  const allowed = [
+    'Video stuck at 50% on iPhone Safari when downloading an Instagram reel',
+    'Would love a shortcut to convert to MP3 or support Threads links!',
+    'Audio is missing on 1080p YouTube video https://youtube.com/watch?v=abc123',
+    'Can you add a class or pass-through option for 4K HDR videos?',
+    '',
+  ]
+  for (const msg of allowed) {
+    assert.equal(checkFeedbackRespectful(msg).ok, true, `Expected benign text to pass: ${msg}`)
+  }
+
+  const blocked = [
+    'This site is fucking broken',
+    'f*ck you dev',
+    'f u c k this app',
+    'you are an idiot and loser',
+    'your app is pure trash and garbage',
+    'k y s',
+    'THIS WHOLE APP IS COMPLETELY USELESS AND NEVER WORKS AT ALL!!!',
+  ]
+  for (const msg of blocked) {
+    assert.equal(checkFeedbackRespectful(msg).ok, false, `Expected abusive text to be blocked: ${msg}`)
+  }
 })

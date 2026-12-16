@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   ClipboardPaste, Download, Loader, AlertCircle,
-  X, Settings, RefreshCw, Bug, Share, Clock, Smartphone, Sliders
+  X, Settings, RefreshCw, Bug, Share, Clock, Smartphone, Sliders, Sparkles, Activity
 } from 'lucide-react'
 import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
 import { runWorker } from '@/lib/webcodecs-client'
@@ -138,7 +138,20 @@ function detectPlatformBadge(rawUrl: string): { label: string; bg: string } | nu
   return null
 }
 
-const PLATFORM_CHIPS = ['YouTube', 'X', 'Instagram', 'TikTok', 'Reddit', '+1800']
+interface SystemStatusPayload {
+  overall: 'online' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+  label: string
+  maintenanceMessage?: string
+  services: {
+    downloads: 'operational' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+    photos: 'operational' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+    youtube: 'operational' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+    x: 'operational' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+    instagram: 'operational' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+    tiktok: 'operational' | 'busy' | 'degraded' | 'maintenance' | 'offline'
+  }
+  checkedAt: number
+}
 
 function isVideoUrl(text: string): boolean {
   if (!text || text.length > 500) return false
@@ -518,9 +531,12 @@ export default function GrabberApp() {
   const [downloads, setDownloads] = useState<DownloadJob[]>([])
   const [settings, setSettings] = useState(defaultSettings)
   const [showSettings, setShowSettings] = useState(false)
-  const [bugModal, setBugModal] = useState<{ url?: string; error?: string } | null>(null)
+  const [bugModal, setBugModal] = useState<{ kind?: 'bug' | 'feature'; url?: string; error?: string } | null>(null)
   const [showIosInstallTip, setShowIosInstallTip] = useState(false)
   const [showShortcutModal, setShowShortcutModal] = useState(false)
+  const [showStatusModal, setShowStatusModal] = useState(false)
+  const [sysStatus, setSysStatus] = useState<SystemStatusPayload | null>(null)
+  const [statusLoading, setStatusLoading] = useState(false)
   const [activeTab, setActiveTab] = useState<'download' | 'editor'>('download')
   const [recentLinks, setRecentLinks] = useState<RecentLink[]>([])
   const urlParamHandled = useRef(false)
@@ -608,6 +624,39 @@ export default function GrabberApp() {
     setSettings(loadSettings())
     setRecentLinks(loadRecentLinks())
   }, [])
+
+  // Live system status check (runs on mount, every 60s, and on manual refresh)
+  const refreshSystemStatus = useCallback(async () => {
+    setStatusLoading(true)
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' })
+      if (!res.ok) throw new Error('Status check failed')
+      const data = await res.json() as SystemStatusPayload
+      setSysStatus(data)
+    } catch {
+      setSysStatus({
+        overall: 'offline',
+        label: 'Offline',
+        services: {
+          downloads: 'offline',
+          photos: 'offline',
+          youtube: 'offline',
+          x: 'offline',
+          instagram: 'offline',
+          tiktok: 'offline',
+        },
+        checkedAt: Date.now(),
+      })
+    } finally {
+      setStatusLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    refreshSystemStatus()
+    const id = setInterval(refreshSystemStatus, 60_000)
+    return () => clearInterval(id)
+  }, [refreshSystemStatus])
 
   const recordRecent = useCallback((rawUrl: string, title?: string) => {
     const cleanUrl = rawUrl.trim()
@@ -1554,20 +1603,29 @@ export default function GrabberApp() {
       {/* Invisible Turnstile bot check (renders nothing when site key is unset) */}
       <TurnstileGate />
 
-      {/* Toolbar — clean retro console strip */}
+      {/* Toolbar — live system status + settings */}
       <header className="w-full px-3 pt-3">
         <div className="toolbar flex items-center justify-between gap-2 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-primary">
-          <span className="py-1 inline-flex items-center gap-1.5 font-bold tracking-[0.12em]">
+          <button
+            type="button"
+            onClick={() => { setShowStatusModal(true); refreshSystemStatus() }}
+            className="py-1 px-1.5 -ml-1.5 inline-flex items-center gap-1.5 font-bold tracking-[0.1em] hover:text-accent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+            title="View live system status"
+          >
             <span
               className={`inline-block h-2 w-2 border border-subtle ${
-                loading || feed.some(e => e.kind === 'video' ? (e.dl.status !== 'done' && e.dl.status !== 'error') : !e.job.ready && e.job.status !== 'error')
-                  ? 'bg-[#d99b1e] animate-pulse'
-                  : 'bg-[#1e7c2c]'
+                !sysStatus
+                  ? 'bg-[#7b8499] animate-pulse'
+                  : sysStatus.overall === 'online'
+                    ? 'bg-[#1e7c2c]'
+                    : sysStatus.overall === 'busy' || sysStatus.overall === 'degraded'
+                      ? 'bg-[#d99b1e] animate-pulse'
+                      : 'bg-[#ab2f3b]'
               }`}
               aria-hidden
             />
-            GRABBER.EXE
-          </span>
+            <span>{sysStatus ? sysStatus.label : 'Checking…'}</span>
+          </button>
           <button
             onClick={() => setShowSettings(!showSettings)}
             className="raised px-2.5 py-1 text-[10px] font-bold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
@@ -1690,7 +1748,7 @@ export default function GrabberApp() {
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && fetchInfo(url)}
-                placeholder='Paste a video or post URL...'
+                placeholder='Paste a YouTube, X, Instagram, or TikTok link...'
                 className={`w-full h-10 inset-field pl-3.5 text-sm outline-none transition-colors ${
                   url.trim() ? 'pr-20' : 'pr-3.5'
                 }`}
@@ -1786,7 +1844,7 @@ export default function GrabberApp() {
             <AlertCircle size={16} className="flex-shrink-0" />
             <span className="flex-1">{error}</span>
             <button
-              onClick={() => setBugModal({ url: url.trim() || undefined, error })}
+              onClick={() => setBugModal({ kind: 'bug', url: url.trim() || undefined, error })}
               className="raised px-2 py-1 text-[10px] font-bold text-text-primary flex items-center gap-1 flex-shrink-0"
               title="Report this error"
             >
@@ -2100,7 +2158,7 @@ export default function GrabberApp() {
                         <p className="text-xs text-danger">{dl.error}</p>
                         {dl.error !== 'Cancelled' && (
                           <button
-                            onClick={() => setBugModal({ url: dl.url, error: dl.error })}
+                            onClick={() => setBugModal({ kind: 'bug', url: dl.url, error: dl.error })}
                             className="raised px-2 py-0.5 text-[10px] font-bold text-text-primary flex items-center gap-1 flex-shrink-0"
                           >
                             <Bug size={10} /> Report
@@ -2172,71 +2230,40 @@ export default function GrabberApp() {
           </div>
         )}
 
-        {/* Clean idle area: compact platform chips + recent links + iPhone tip */}
-        {videos.length === 0 && !loading && feed.length === 0 && (
-          <div className="space-y-4 pt-1">
-            {/* Supported platform chips */}
-            <div className="flex flex-wrap items-center justify-center gap-1.5">
-              {PLATFORM_CHIPS.map((name) => (
-                <span
-                  key={name}
-                  className="chip-tag px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
-                >
-                  {name}
+        {/* Clean idle area: only local recent links once the user has history */}
+        {videos.length === 0 && !loading && feed.length === 0 && recentLinks.length > 0 && (
+          <div className="pt-1">
+            <div className="panel p-3 space-y-2 animate-fade-in">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-text-secondary">
+                  <Clock size={11} /> Recent
                 </span>
-              ))}
-            </div>
-
-            {/* Local recent history (last 5 fetched links in this browser) */}
-            {recentLinks.length > 0 && (
-              <div className="panel p-3 space-y-2 animate-fade-in">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-text-secondary">
-                    <Clock size={11} /> Recent
-                  </span>
+                <button
+                  onClick={clearRecentLinks}
+                  className="text-[10px] font-bold uppercase tracking-wider text-text-muted hover:text-danger transition-colors"
+                >
+                  Clear
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {recentLinks.map((item) => (
                   <button
-                    onClick={clearRecentLinks}
-                    className="text-[10px] font-bold uppercase tracking-wider text-text-muted hover:text-danger transition-colors"
+                    key={item.url}
+                    onClick={() => { setUrl(item.url); fetchInfo(item.url) }}
+                    className="w-full text-left inset-field px-2.5 py-2 flex items-center gap-2 hover:brightness-110 transition-all"
+                    style={{ textTransform: 'none', letterSpacing: 'normal' }}
                   >
-                    Clear
+                    {item.platform && (
+                      <span className="px-1.5 py-0.5 bg-accent text-white text-[9px] font-bold uppercase flex-shrink-0">
+                        {item.platform}
+                      </span>
+                    )}
+                    <span className="text-xs text-[#e5eaf3] truncate flex-1">{item.title}</span>
+                    <Download size={12} className="text-[#8fa3c2] flex-shrink-0" />
                   </button>
-                </div>
-                <div className="space-y-1.5">
-                  {recentLinks.map((item) => (
-                    <button
-                      key={item.url}
-                      onClick={() => { setUrl(item.url); fetchInfo(item.url) }}
-                      className="w-full text-left inset-field px-2.5 py-2 flex items-center gap-2 hover:brightness-110 transition-all"
-                      style={{ textTransform: 'none', letterSpacing: 'normal' }}
-                    >
-                      {item.platform && (
-                        <span className="px-1.5 py-0.5 bg-accent text-white text-[9px] font-bold uppercase flex-shrink-0">
-                          {item.platform}
-                        </span>
-                      )}
-                      <span className="text-xs text-[#e5eaf3] truncate flex-1">{item.title}</span>
-                      <Download size={12} className="text-[#8fa3c2] flex-shrink-0" />
-                    </button>
-                  ))}
-                </div>
+                ))}
               </div>
-            )}
-
-            {/* Compact iPhone / Shortcut tip card */}
-            <button
-              type="button"
-              onClick={() => setShowShortcutModal(true)}
-              className="w-full panel px-3.5 py-2.5 flex items-center gap-2.5 text-left hover:brightness-[1.03] transition-all"
-              style={{ textTransform: 'none', letterSpacing: 'normal' }}
-            >
-              <Smartphone size={16} className="text-accent flex-shrink-0" />
-              <div className="flex-1 min-w-0">
-                <p className="text-xs font-bold text-text-primary">Save straight to iPhone Photos</p>
-                <p className="text-[11px] text-text-secondary truncate">
-                  Add to Home Screen or set up the 1-tap Share Sheet Shortcut →
-                </p>
-              </div>
-            </button>
+            </div>
           </div>
         )}
         </>
@@ -2254,10 +2281,10 @@ export default function GrabberApp() {
           </button>
           <div className="flex items-center gap-3 font-semibold uppercase tracking-wider">
             <button
-              onClick={() => setBugModal({ url: url.trim() || undefined, error: error || undefined })}
+              onClick={() => setBugModal({ kind: 'feature', url: url.trim() || undefined, error: error || undefined })}
               className="text-text-primary hover:text-accent transition-colors inline-flex items-center gap-1"
             >
-              <Bug size={11} /> Report bug
+              <Sparkles size={11} /> Ideas &amp; Bugs
             </button>
             {DESKTOP_URL && (
               <a href={DESKTOP_URL} target="_blank" rel="noopener noreferrer" className="text-text-primary hover:text-accent transition-colors">
@@ -2277,6 +2304,95 @@ export default function GrabberApp() {
           </div>
         </div>
       </footer>
+
+      {/* Live System Status modal */}
+      {showStatusModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm animate-backdrop-in" onClick={() => setShowStatusModal(false)} />
+          <div className="relative w-full max-w-sm panel p-4 space-y-3 animate-fade-in">
+            <div className="flex items-center justify-between gap-2">
+              <p className="pixel-head text-xs font-bold uppercase tracking-[0.2em] flex items-center gap-1.5">
+                <Activity size={14} /> System Status
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={refreshSystemStatus}
+                  disabled={statusLoading}
+                  className="h-7 w-7 grid place-items-center raised text-text-primary"
+                  title="Refresh status"
+                  aria-label="Refresh status"
+                >
+                  <RefreshCw size={12} className={statusLoading ? 'animate-spin' : ''} />
+                </button>
+                <button
+                  onClick={() => setShowStatusModal(false)}
+                  className="h-7 w-7 grid place-items-center raised text-text-primary"
+                  aria-label="Close"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+
+            {sysStatus?.maintenanceMessage && (
+              <div className="bg-surface-2/80 border border-subtle p-2.5 text-xs text-danger font-semibold">
+                {sysStatus.maintenanceMessage}
+              </div>
+            )}
+
+            <div className="inset-field p-2.5 space-y-2 text-xs">
+              {([
+                ['Download Engine', sysStatus?.services.downloads ?? 'operational'],
+                ['Photo Engine', sysStatus?.services.photos ?? 'operational'],
+                ['YouTube', sysStatus?.services.youtube ?? 'operational'],
+                ['X / Twitter', sysStatus?.services.x ?? 'operational'],
+                ['Instagram', sysStatus?.services.instagram ?? 'operational'],
+                ['TikTok', sysStatus?.services.tiktok ?? 'operational'],
+                ['On-Device Encoder', webCodecsSupported ? 'operational' : 'busy'],
+              ] as const).map(([label, state]) => {
+                const isEncoderFallback = label === 'On-Device Encoder' && !webCodecsSupported
+                const badgeText = isEncoderFallback
+                  ? 'Direct mode'
+                  : state === 'operational'
+                    ? 'Operational'
+                    : state === 'busy'
+                      ? 'High load'
+                      : state === 'degraded'
+                        ? 'Degraded'
+                        : state === 'maintenance'
+                          ? 'Maintenance'
+                          : 'Offline'
+                const dotColor = isEncoderFallback
+                  ? 'bg-[#6ca0de]'
+                  : state === 'operational'
+                    ? 'bg-[#2fb344]'
+                    : state === 'busy' || state === 'degraded'
+                      ? 'bg-[#eab308]'
+                      : 'bg-[#e0525e]'
+                return (
+                  <div key={label} className="flex items-center justify-between gap-2 text-[#dfe5f0]">
+                    <span>{label}</span>
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider">
+                      <span className={`inline-block h-2 w-2 ${dotColor}`} />
+                      {badgeText}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+
+            <div className="flex items-center justify-between text-[10px] text-text-muted">
+              <span>Live check · auto-refreshes every 60s</span>
+              <button
+                onClick={() => { setShowStatusModal(false); setBugModal({ kind: 'bug' }) }}
+                className="text-text-primary hover:text-accent font-bold uppercase tracking-wider"
+              >
+                Report issue →
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* iPhone / Home Screen + Share Sheet Shortcut modal */}
       {showShortcutModal && (
@@ -2320,6 +2436,7 @@ export default function GrabberApp() {
 
       {bugModal && (
         <BugReportModal
+          initialKind={bugModal.kind}
           initialUrl={bugModal.url}
           initialError={bugModal.error}
           webCodecsSupported={webCodecsSupported}

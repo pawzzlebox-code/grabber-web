@@ -27,6 +27,8 @@ export interface BugReport {
   id: string
   createdAt: number
   status: 'open' | 'resolved'
+  kind?: 'bug' | 'feature'
+  category?: string
   note: string
   url?: string
   errorText?: string
@@ -199,6 +201,8 @@ export class AnalyticsStore {
   }
 
   addBugReport(input: {
+    kind?: 'bug' | 'feature'
+    category?: string
     note: string
     url?: string
     errorText?: string
@@ -210,6 +214,8 @@ export class AnalyticsStore {
       id: crypto.randomBytes(6).toString('hex'),
       createdAt: Date.now(),
       status: 'open',
+      kind: input.kind === 'feature' ? 'feature' : 'bug',
+      category: input.category ? input.category.trim().slice(0, 60) : undefined,
       note: input.note.trim().slice(0, 1000),
       url: input.url ? input.url.trim().slice(0, 500) : undefined,
       errorText: input.errorText ? input.errorText.trim().slice(0, 300) : undefined,
