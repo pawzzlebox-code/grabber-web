@@ -6,6 +6,7 @@ import {
   isAdminRequest,
   isValidAdminMutationRequest,
   verifyAdminPassword,
+  verifyCfAccessRequest,
 } from '@/lib/admin-auth'
 import { SlidingWindowLimiter, clientIpFrom } from '@/lib/rate-limit'
 
@@ -20,6 +21,9 @@ export async function GET(req: NextRequest) {
   if (!isAdminConfigured()) {
     return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
   }
+  if (!(await verifyCfAccessRequest(req))) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
+  }
   return NextResponse.json(
     { authenticated: isAdminRequest(req) },
     { headers: NO_STORE },
@@ -29,6 +33,9 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   if (!isAdminConfigured()) {
     return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
+  }
+  if (!(await verifyCfAccessRequest(req))) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }
   if (!isValidAdminMutationRequest(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
@@ -58,6 +65,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  if (!(await verifyCfAccessRequest(req))) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
+  }
   if (!isValidAdminMutationRequest(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }

@@ -43,31 +43,35 @@ export async function GET(
 ) {
   const origin = req.headers.get('origin')
   if (!isAllowedOrigin(origin)) {
-    return new Response('Origin not allowed', { status: 403 })
+    return NextResponse.json({ error: 'Origin not allowed.' }, { status: 403 })
   }
   const cors = corsHeadersFor(origin, 'GET, OPTIONS')
+  const errHeaders = { 'Cache-Control': 'no-store', ...cors }
   const { id } = await params
   if (!isUuidV4(id)) {
-    return new Response('Not found', { status: 404, headers: cors })
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: errHeaders })
   }
 
   const job = getDownload(id)
   if (!job || job.status !== 'done' || !job.filePath) {
-    return new Response('Not found', { status: 404, headers: cors })
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: errHeaders })
   }
 
   if (!isContainedRegularFile(job.filePath, TEMP_DIR)) {
-    return new Response('File not found', { status: 404, headers: cors })
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: errHeaders })
   }
 
   const stat = fs.statSync(job.filePath)
   const total = stat.size
   const parsedRange = parseByteRange(req.headers.get('range'), total)
   if (parsedRange.kind === 'invalid') {
-    return new Response('Range not satisfiable', {
-      status: 416,
-      headers: { 'Content-Range': `bytes */${total}`, 'Cache-Control': 'no-store', ...cors },
-    })
+    return NextResponse.json(
+      { error: 'Range not satisfiable' },
+      {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${total}`, 'Cache-Control': 'no-store', ...cors },
+      },
+    )
   }
 
   const start = parsedRange.kind === 'range' ? parsedRange.start : 0

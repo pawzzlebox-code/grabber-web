@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { isAdminRequest, isValidAdminMutationRequest } from '@/lib/admin-auth'
+import { authorizeAdminRequest, isAdminConfigured, isValidAdminMutationRequest } from '@/lib/admin-auth'
 import { analytics } from '@/lib/analytics'
 import { clearInfoCache, reclaimDiskSpace } from '@/lib/downloads'
 import { reclaimPhotoSpace } from '@/lib/photos'
@@ -9,10 +9,17 @@ export const dynamic = 'force-dynamic'
 const NO_STORE = { 'Cache-Control': 'private, no-store' }
 
 export async function POST(req: NextRequest) {
+  if (!isAdminConfigured()) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
+  }
   if (!isValidAdminMutationRequest(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }
-  if (!isAdminRequest(req)) {
+  const { cfAccessOk, adminOk } = await authorizeAdminRequest(req)
+  if (!cfAccessOk) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
+  }
+  if (!adminOk) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: NO_STORE })
   }
 

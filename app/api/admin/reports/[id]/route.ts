@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { isAdminRequest, isValidAdminMutationRequest } from '@/lib/admin-auth'
+import { authorizeAdminRequest, isAdminConfigured, isValidAdminMutationRequest } from '@/lib/admin-auth'
 import { analytics } from '@/lib/analytics'
 
 export const dynamic = 'force-dynamic'
@@ -11,10 +11,17 @@ export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  if (!isAdminConfigured()) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
+  }
   if (!isValidAdminMutationRequest(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }
-  if (!isAdminRequest(req)) {
+  const { cfAccessOk, adminOk } = await authorizeAdminRequest(req)
+  if (!cfAccessOk) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
+  }
+  if (!adminOk) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: NO_STORE })
   }
   const { id } = await params
@@ -37,10 +44,17 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  if (!isAdminConfigured()) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
+  }
   if (!isValidAdminMutationRequest(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }
-  if (!isAdminRequest(req)) {
+  const { cfAccessOk, adminOk } = await authorizeAdminRequest(req)
+  if (!cfAccessOk) {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
+  }
+  if (!adminOk) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: NO_STORE })
   }
   const { id } = await params

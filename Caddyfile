@@ -53,9 +53,13 @@
     -X-Nextjs-Stale-Time
   }
 
-  # Never cache /admin or /api/admin/* at any edge or browser
-  @adminPaths path /admin /admin/* /api/admin/*
+  # Never cache /admin* or /api/admin/* at any edge or browser
+  @adminPaths path /admin* /api/admin/*
   header @adminPaths >Cache-Control "private, no-store"
+
+  # Prevent search engine indexing of /admin* and /api/* without exposing paths in robots.txt
+  @noindexPaths path /admin* /api /api/*
+  header @noindexPaths >X-Robots-Tag "noindex, nofollow"
 
   # Never allow Next.js App Router RSC flight payloads to carry 1-year static
   # s-maxage headers (prevents edge cache poisoning under any proxy rule).
