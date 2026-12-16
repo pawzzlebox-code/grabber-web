@@ -23,8 +23,8 @@ ENV NEXT_PUBLIC_DMCA_EMAIL=${NEXT_PUBLIC_DMCA_EMAIL}
 
 RUN npm run build
 
-# Stage 3: Pinned official Deno binary (eliminates unverified curl | sh in build)
-FROM denoland/deno:bin-2.2.4 AS deno_bin
+# Stage 3: Pinned official Deno binary (eliminates unverified curl | sh in build; 2.9.9 supported by yt-dlp JSC)
+FROM denoland/deno:bin-2.9.9@sha256:74bca2de49326b26819757c96ba4f88a1dc38e4e63e02793a34891a5f5e704b9 AS deno_bin
 
 # Stage 4: Production runtime — OS tools cached, Next.js build copied, and
 # Python extractors placed in a final cache-bustable layer so daily cron runs

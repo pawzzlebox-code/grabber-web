@@ -545,7 +545,7 @@ test('MED-01, MED-03, MED-04, MED-05 & LOW-03: CSP/COOP/CORP headers, supply-cha
 
   const dockerfile = fs.readFileSync(path.join(WEB_ROOT, 'Dockerfile'), 'utf-8')
   assert.doesNotMatch(dockerfile, /deno\.land\/install\.sh\s*\|\s*sh/)
-  assert.match(dockerfile, /FROM denoland\/deno:bin-2\.2\.4/)
+  assert.match(dockerfile, /FROM denoland\/deno:bin-2\.9\.9@sha256:/)
 
   const compose = fs.readFileSync(path.join(WEB_ROOT, 'docker-compose.public.yml'), 'utf-8')
   assert.doesNotMatch(compose, /bgutil-ytdlp-pot-provider:latest/)
