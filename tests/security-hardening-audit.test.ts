@@ -646,6 +646,7 @@ test('MED-01, MED-03, MED-04, MED-05 & LOW-03: CSP/COOP/CORP headers, supply-cha
   }
   assert.match(caddy, /@noindexPaths path \/admin\* \/api \/api\/\*/)
   assert.match(caddy, /header @noindexPaths >X-Robots-Tag "noindex, nofollow"/)
+  assert.match(caddy, /@hiddenStaticChunks path \/_next\/static\/chunks\/app\/admin\/\* \/_next\/static\/chunks\/app\/api\/\*/)
 
   const healthAlert = fs.readFileSync(path.join(WEB_ROOT, 'scripts/health-alert.sh'), 'utf-8')
   assert.doesNotMatch(healthAlert, /STAMP_FILE="\/tmp\//)
@@ -653,6 +654,22 @@ test('MED-01, MED-03, MED-04, MED-05 & LOW-03: CSP/COOP/CORP headers, supply-cha
 })
 
 test('RECON-01: .next/static build artifacts leak zero admin strings, route maps, or schemas, and admin-ui DOM prevents XSS', () => {
+  const nextCfg = fs.readFileSync(path.join(WEB_ROOT, 'next.config.js'), 'utf-8')
+  assert.match(nextCfg, /clientRouterFilter:\s*false/)
+
+  const adminPageSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/admin/page.tsx'), 'utf-8')
+  // External controller script must be hoistable `async` (never `defer`, which triggers React #418 hydration reset)
+  assert.doesNotMatch(adminPageSrc, /<script[^>]*\bdefer\b/)
+  assert.match(adminPageSrc, /<script src="\/api\/admin\/ui\?v=auth" async \/>/)
+  assert.match(adminPageSrc, /<script src="\/api\/admin\/ui\?v=app" async \/>/)
+  // `#adm-err` must not combine `hidden` with static `flex` class (Tailwind `.flex` overrides `[hidden]`)
+  assert.doesNotMatch(adminPageSrc, /id="adm-err"[^>]*className="[^"]*\bflex\b/)
+  assert.match(adminPageSrc, /id="adm-err"[^>]*className="hidden\b/)
+
+  const adminAuthRouteSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/api/admin/auth/route.ts'), 'utf-8')
+  const deleteIdx = adminAuthRouteSrc.indexOf('export async function DELETE')
+  assert.ok(deleteIdx > 0 && adminAuthRouteSrc.slice(deleteIdx).includes('isAdminConfigured()'))
+
   const staticDir = path.join(WEB_ROOT, '.next', 'static')
   if (fs.existsSync(staticDir)) {
     const walk = (dir: string): string[] => {
@@ -664,12 +681,15 @@ test('RECON-01: .next/static build artifacts leak zero admin strings, route maps
       }
       return out
     }
-    const forbidden = /Grabber Admin|\/api\/admin|AdminDashboard|AdminLoginForm|AdminClientGate|activeVideoJobs|activePhotoJobs|diskFreeBytes|nodeVersion|clear-activity|clear-temp|clear-cache|adm-login-form|adm-secret/
+    const forbiddenContent = /Grabber Admin|\/api\/admin|AdminDashboard|AdminLoginForm|AdminClientGate|activeVideoJobs|activePhotoJobs|diskFreeBytes|nodeVersion|clear-activity|clear-temp|clear-cache|adm-login-form|adm-secret|__routerFilter(?:Static|Dynamic):\{/
+    const forbiddenRelPath = /(?:^|[\\/])(?:admin|api|internal)(?:[\\/]|$)/i
     const files = walk(staticDir)
     assert.ok(files.length > 0, 'Expected .next/static to contain client assets')
     for (const f of files) {
+      const rel = path.relative(staticDir, f)
+      assert.doesNotMatch(rel, forbiddenRelPath, `Hidden route path stub leaked into .next/static filename: ${rel}`)
       const text = fs.readFileSync(f, 'utf-8')
-      assert.doesNotMatch(text, forbidden, `Admin symbol leaked into public static asset: ${path.relative(WEB_ROOT, f)}`)
+      assert.doesNotMatch(text, forbiddenContent, `Admin symbol or route filter leaked into public static asset: ${rel}`)
     }
   }
 
@@ -1024,6 +1044,40 @@ test('RECON-03: Origin-side Cloudflare Access RS256 JWT verification enforces JW
     )
   }
   assert.equal(fetchCount, 2, 'Unknown-kid spam within 60s cooldown must not trigger extra JWKS fetches')
+
+  // 4b. Expired-TTL (>1h, `!isFresh`) transient JWKS 502 outage MUST still honor 60s cooldown
+  // while immediately serving the bounded 24h stale key without repeated outbound fetches!
+  let failingCalls = 0
+  const failingFetcher = (async () => {
+    failingCalls++
+    return new Response('Bad Gateway', { status: 502 })
+  }) as typeof fetch
+  const postTtlNow = baseNow + 3700 // > 1h JWKS TTL
+  const postTtlTok = signJwt(
+    { alg: 'RS256', kid: 'kid_primary_01' },
+    { ...validPayload, iat: postTtlNow - 10, nbf: postTtlNow - 10, exp: postTtlNow + 3600 },
+  )
+  assert.equal(
+    await verifyCfAccessJwt(postTtlTok, { teamDomain: team, aud, nowSec: postTtlNow, jwksFetcher: failingFetcher }),
+    true,
+  )
+  assert.equal(failingCalls, 1)
+  for (let i = 0; i < 5; i++) {
+    assert.equal(
+      await verifyCfAccessJwt(postTtlTok, { teamDomain: team, aud, nowSec: postTtlNow + 5 + i, jwksFetcher: failingFetcher }),
+      true,
+    )
+    const spamTok = signJwt(
+      { alg: 'RS256', kid: `post_ttl_spam_${i}` },
+      { ...validPayload, iat: postTtlNow - 10, nbf: postTtlNow - 10, exp: postTtlNow + 3600 },
+      wrongKp.privateKey,
+    )
+    assert.equal(
+      await verifyCfAccessJwt(spamTok, { teamDomain: team, aud, nowSec: postTtlNow + 5 + i, jwksFetcher: failingFetcher }),
+      false,
+    )
+  }
+  assert.equal(failingCalls, 1, 'Expired-TTL JWKS failure must enforce 60s retry cooldown')
 
   // 5. Env-level behavior: no-op when both unset, fail-closed on partial config, full two-layer check when configured
   const prevTeam = process.env.CF_ACCESS_TEAM_DOMAIN

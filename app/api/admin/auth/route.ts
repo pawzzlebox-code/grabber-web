@@ -65,6 +65,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  if (!isAdminConfigured()) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
+  }
   if (!(await verifyCfAccessRequest(req))) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
   }

@@ -7,6 +7,45 @@
 
 export const ADMIN_LOGIN_SCRIPT = `'use strict';
 (function () {
+  function hasReactBinding(node) {
+    if (!node) return false;
+    var keys = Object.keys(node);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('__react') === 0) return true;
+    }
+    return false;
+  }
+
+  function whenHydrated(anchorId, fn) {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      fn();
+      return;
+    }
+    var started = false;
+    function finish() {
+      if (started) return;
+      started = true;
+      fn();
+    }
+    function waitReact() {
+      var deadline = Date.now() + 1200;
+      function check() {
+        var el = document.getElementById(anchorId);
+        if (!el || hasReactBinding(el) || Date.now() >= deadline) {
+          finish();
+          return;
+        }
+        setTimeout(check, 16);
+      }
+      check();
+    }
+    if (document.readyState === 'complete') {
+      waitReact();
+    } else {
+      window.addEventListener('load', waitReact, { once: true });
+    }
+  }
+
   function init() {
     var form = document.getElementById('adm-login-form');
     var input = document.getElementById('adm-secret');
@@ -16,11 +55,28 @@ export const ADMIN_LOGIN_SCRIPT = `'use strict';
     if (!form || !input || !errBox || !errText || !btn) return;
 
     var signingIn = false;
+    function setErr(msg) {
+      errText.textContent = msg || '';
+      if (msg) {
+        errBox.hidden = false;
+        if (errBox.classList) {
+          errBox.classList.remove('hidden');
+          errBox.classList.add('flex');
+        }
+      } else {
+        errBox.hidden = true;
+        if (errBox.classList) {
+          errBox.classList.remove('flex');
+          errBox.classList.add('hidden');
+        }
+      }
+    }
     function syncBtn() {
       btn.disabled = signingIn || !input.value.trim();
       btn.textContent = signingIn ? 'Checking\\u2026' : 'Continue';
     }
     input.addEventListener('input', syncBtn);
+    setErr('');
     syncBtn();
 
     form.addEventListener('submit', function (e) {
@@ -28,8 +84,7 @@ export const ADMIN_LOGIN_SCRIPT = `'use strict';
       var secret = input.value;
       if (signingIn || !secret.trim()) return;
       signingIn = true;
-      errBox.hidden = true;
-      errText.textContent = '';
+      setErr('');
       syncBtn();
 
       fetch('/api/admin/auth', {
@@ -45,16 +100,14 @@ export const ADMIN_LOGIN_SCRIPT = `'use strict';
         })
         .then(function (result) {
           if (!result.ok) {
-            errText.textContent = (result.body && result.body.error) ? String(result.body.error) : 'Sign in failed.';
-            errBox.hidden = false;
+            setErr((result.body && result.body.error) ? String(result.body.error) : 'Sign in failed.');
             return;
           }
           input.value = '';
           window.location.reload();
         })
         .catch(function () {
-          errText.textContent = 'Network error \\u2014 could not sign in.';
-          errBox.hidden = false;
+          setErr('Network error \\u2014 could not sign in.');
         })
         .finally(function () {
           signingIn = false;
@@ -63,11 +116,7 @@ export const ADMIN_LOGIN_SCRIPT = `'use strict';
     });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
-  }
+  whenHydrated('adm-login-form', init);
 })();
 `
 
@@ -166,6 +215,58 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
     return p;
   }
 
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function setHidden(node, hide) {
+    if (!node) return;
+    node.hidden = !!hide;
+    if (node.classList) {
+      if (hide) node.classList.add('hidden');
+      else node.classList.remove('hidden');
+    }
+  }
+
+  function hasReactBinding(node) {
+    if (!node) return false;
+    var keys = Object.keys(node);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('__react') === 0) return true;
+    }
+    return false;
+  }
+
+  function whenHydrated(anchorId, fn) {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      fn();
+      return;
+    }
+    var started = false;
+    function finish() {
+      if (started) return;
+      started = true;
+      fn();
+    }
+    function waitReact() {
+      var deadline = Date.now() + 1200;
+      function check() {
+        var el = document.getElementById(anchorId);
+        if (!el || hasReactBinding(el) || Date.now() >= deadline) {
+          finish();
+          return;
+        }
+        setTimeout(check, 16);
+      }
+      check();
+    }
+    if (document.readyState === 'complete') {
+      waitReact();
+    } else {
+      window.addEventListener('load', waitReact, { once: true });
+    }
+  }
+
   function init() {
     var state = {
       data: null,
@@ -177,60 +278,60 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
       noteTimer: null,
     };
 
-    var noteEl = document.getElementById('adm-note');
-    var refreshBtn = document.getElementById('adm-refresh');
-    var refreshIcon = document.getElementById('adm-refresh-icon');
-    var logoutBtn = document.getElementById('adm-logout');
-    var kpiInfo = document.getElementById('kpi-info');
-    var kpiVideo = document.getElementById('kpi-video');
-    var kpiPhoto = document.getElementById('kpi-photo');
-    var kpiError = document.getElementById('kpi-error');
-    var kpiSuccess = document.getElementById('kpi-success');
-    var sysSection = document.getElementById('adm-sys-section');
-    var sysMeta = document.getElementById('sys-meta');
-    var sysJobs = document.getElementById('sys-jobs');
-    var sysInfoPool = document.getElementById('sys-info-pool');
-    var sysDlPool = document.getElementById('sys-dl-pool');
-    var sysDisk = document.getElementById('sys-disk');
-    var platHeading = document.getElementById('plat-heading');
-    var platRows = document.getElementById('plat-rows');
-    var topErrorsBox = document.getElementById('top-errors');
-    var actSummary = document.getElementById('act-summary');
-    var actErrBtn = document.getElementById('act-err-btn');
-    var actClearBtn = document.getElementById('act-clear');
-    var actListBox = document.getElementById('act-list');
-    var repSummary = document.getElementById('rep-summary');
-    var repListBox = document.getElementById('rep-list');
-    var maintToggleBtn = document.getElementById('maint-toggle');
-    var maintInput = document.getElementById('maint-input');
-    var maintSaveBtn = document.getElementById('maint-save');
-    var reclaimBtn = document.getElementById('act-reclaim-temp');
-    var flushBtn = document.getElementById('act-flush-cache');
-
+    var refreshBtn = byId('adm-refresh');
+    var logoutBtn = byId('adm-logout');
     if (!refreshBtn || !logoutBtn) return;
 
     function flashNote(msg) {
+      var noteEl = byId('adm-note');
       if (!noteEl) return;
       if (state.noteTimer) clearTimeout(state.noteTimer);
       noteEl.textContent = msg;
-      noteEl.hidden = !msg;
+      setHidden(noteEl, !msg);
       if (msg) {
         state.noteTimer = setTimeout(function () {
-          noteEl.textContent = '';
-          noteEl.hidden = true;
+          var cur = byId('adm-note');
+          if (cur) {
+            cur.textContent = '';
+            setHidden(cur, true);
+          }
         }, 3000);
       }
     }
 
     function syncLoadingUi() {
-      refreshBtn.disabled = state.loading;
-      if (refreshIcon) {
+      var rBtn = byId('adm-refresh');
+      var refreshIcon = byId('adm-refresh-icon');
+      if (rBtn) rBtn.disabled = state.loading;
+      if (refreshIcon && refreshIcon.classList) {
         if (state.loading) refreshIcon.classList.add('animate-spin');
         else refreshIcon.classList.remove('animate-spin');
       }
     }
 
     function render() {
+      var kpiInfo = byId('kpi-info');
+      var kpiVideo = byId('kpi-video');
+      var kpiPhoto = byId('kpi-photo');
+      var kpiError = byId('kpi-error');
+      var kpiSuccess = byId('kpi-success');
+      var sysSection = byId('adm-sys-section');
+      var sysMeta = byId('sys-meta');
+      var sysJobs = byId('sys-jobs');
+      var sysInfoPool = byId('sys-info-pool');
+      var sysDlPool = byId('sys-dl-pool');
+      var sysDisk = byId('sys-disk');
+      var platHeading = byId('plat-heading');
+      var platRows = byId('plat-rows');
+      var topErrorsBox = byId('top-errors');
+      var actSummary = byId('act-summary');
+      var actErrBtn = byId('act-err-btn');
+      var actClearBtn = byId('act-clear');
+      var actListBox = byId('act-list');
+      var repSummary = byId('rep-summary');
+      var repListBox = byId('rep-list');
+      var maintToggleBtn = byId('maint-toggle');
+      var maintInput = byId('maint-input');
       var data = state.data;
       var analytics = data && data.analytics ? data.analytics : null;
       var bucket = analytics ? analytics[state.windowKey] : null;
@@ -266,7 +367,7 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
       var sys = data && data.system ? data.system : null;
       if (sysSection) {
         if (sys) {
-          sysSection.hidden = false;
+          setHidden(sysSection, false);
           if (sysMeta) {
             sysMeta.textContent = 'Uptime ' + fmtUptime(sys.uptimeSec) + ' \\u00b7 RSS ' + fmtBytes(sys.rssBytes);
           }
@@ -288,7 +389,7 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
             sysDisk.textContent = fmtBytes(sys.tempBytes) + ' / ' + (freePct !== null ? (freePct + '%') : '\\u2014');
           }
         } else {
-          sysSection.hidden = true;
+          setHidden(sysSection, true);
         }
       }
 
@@ -355,7 +456,7 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
         actErrBtn.textContent = 'Errors (' + errorActivityCount + ')';
       }
       if (actClearBtn) {
-        actClearBtn.hidden = allActivity.length === 0;
+        setHidden(actClearBtn, allActivity.length === 0);
       }
       var actFilterBtns = document.querySelectorAll('[data-act-filter]');
       for (var af = 0; af < actFilterBtns.length; af++) {
@@ -567,9 +668,16 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
         body: JSON.stringify({ status: next }),
       })
         .then(function (res) {
+          if (res.status === 401 || res.status === 403) {
+            window.location.reload();
+            return;
+          }
           if (res.ok) loadStats();
+          else flashNote('Action failed.');
         })
-        .catch(function () {});
+        .catch(function () {
+          flashNote('Action failed.');
+        });
     }
 
     function deleteReport(id) {
@@ -578,12 +686,26 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
         credentials: 'same-origin',
       })
         .then(function (res) {
+          if (res.status === 401 || res.status === 403) {
+            window.location.reload();
+            return;
+          }
           if (res.ok) loadStats();
+          else flashNote('Action failed.');
         })
-        .catch(function () {});
+        .catch(function () {
+          flashNote('Action failed.');
+        });
     }
 
     // Wire static controls
+    var actClearBtn = byId('act-clear');
+    var maintInput = byId('maint-input');
+    var maintToggleBtn = byId('maint-toggle');
+    var maintSaveBtn = byId('maint-save');
+    var reclaimBtn = byId('act-reclaim-temp');
+    var flushBtn = byId('act-flush-cache');
+
     refreshBtn.addEventListener('click', function () {
       loadStats();
     });
@@ -650,7 +772,8 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
     if (maintToggleBtn) {
       maintToggleBtn.addEventListener('click', function () {
         var curEnabled = !!(state.data && state.data.analytics && state.data.analytics.maintenance && state.data.analytics.maintenance.enabled);
-        var msg = maintInput ? maintInput.value : '';
+        var mInp = byId('maint-input');
+        var msg = mInp ? mInp.value : '';
         runAction(
           { action: 'maintenance', enabled: !curEnabled, message: msg },
           curEnabled ? 'Maintenance disabled.' : 'Maintenance enabled.'
@@ -660,7 +783,8 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
 
     if (maintSaveBtn) {
       maintSaveBtn.addEventListener('click', function () {
-        var msg = maintInput ? maintInput.value : '';
+        var mInp = byId('maint-input');
+        var msg = mInp ? mInp.value : '';
         runAction({ action: 'maintenance', message: msg }, 'Message saved.');
       });
     }
@@ -682,10 +806,6 @@ export const ADMIN_DASHBOARD_SCRIPT = `'use strict';
     setInterval(loadStats, 15000);
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
-  }
+  whenHydrated('adm-refresh', init);
 })();
 `

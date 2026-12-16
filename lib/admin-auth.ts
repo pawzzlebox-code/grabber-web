@@ -33,6 +33,7 @@ interface JwksCacheEntry {
   keys: Map<string, crypto.KeyObject>
   fetchedAtMs: number
   lastForceRefreshMs: number
+  lastFailedFetchMs: number
   inflight: Promise<Map<string, crypto.KeyObject> | null> | null
 }
 
@@ -131,7 +132,7 @@ async function resolveCfAccessPublicKey(
 ): Promise<crypto.KeyObject | null> {
   let entry = jwksCache.get(teamDomain)
   if (!entry) {
-    entry = { keys: new Map(), fetchedAtMs: 0, lastForceRefreshMs: 0, inflight: null }
+    entry = { keys: new Map(), fetchedAtMs: 0, lastForceRefreshMs: 0, lastFailedFetchMs: 0, inflight: null }
     jwksCache.set(teamDomain, entry)
   }
 
@@ -140,12 +141,20 @@ async function resolveCfAccessPublicKey(
     return entry.keys.get(kid) || null
   }
 
-  const canForceRefresh = !isFresh || (nowMs - entry.lastForceRefreshMs >= CF_ACCESS_REFRESH_COOLDOWN_MS)
-  if (!canForceRefresh) {
-    return entry.keys.get(kid) || null
+  const failedRecently =
+    entry.lastFailedFetchMs > 0 && nowMs - entry.lastFailedFetchMs < CF_ACCESS_REFRESH_COOLDOWN_MS
+  const forceRefreshOnCooldown =
+    isFresh && entry.lastForceRefreshMs > 0 && nowMs - entry.lastForceRefreshMs < CF_ACCESS_REFRESH_COOLDOWN_MS
+
+  if (failedRecently || forceRefreshOnCooldown) {
+    if (entry.fetchedAtMs > 0 && nowMs - entry.fetchedAtMs < CF_ACCESS_JWKS_MAX_STALE_MS) {
+      return entry.keys.get(kid) || null
+    }
+    return null
   }
 
   if (!entry.inflight) {
+    const wasUnknownKid = entry.fetchedAtMs > 0 && !entry.keys.has(kid)
     if (isFresh) {
       entry.lastForceRefreshMs = nowMs
     }
@@ -159,14 +168,25 @@ async function resolveCfAccessPublicKey(
           cache: 'no-store',
           signal: AbortSignal.timeout(CF_ACCESS_FETCH_TIMEOUT_MS),
         })
-        if (!res.ok) return null
+        if (!res.ok) {
+          currentEntry.lastFailedFetchMs = nowMs
+          return null
+        }
         const json = await res.json()
         const parsed = parseCertsPayload(json)
-        if (parsed.size === 0) return null
+        if (parsed.size === 0) {
+          currentEntry.lastFailedFetchMs = nowMs
+          return null
+        }
         currentEntry.keys = parsed
         currentEntry.fetchedAtMs = nowMs
+        currentEntry.lastFailedFetchMs = 0
+        if (wasUnknownKid && !parsed.has(kid)) {
+          currentEntry.lastForceRefreshMs = nowMs
+        }
         return parsed
       } catch {
+        currentEntry.lastFailedFetchMs = nowMs
         return null
       } finally {
         currentEntry.inflight = null

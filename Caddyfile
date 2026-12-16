@@ -29,6 +29,10 @@
   rewrite @nextImage /_not-found?
   respond @nextImage 404
 
+  @hiddenStaticChunks path /_next/static/chunks/app/admin/* /_next/static/chunks/app/api/*
+  rewrite @hiddenStaticChunks /_not-found?
+  respond @hiddenStaticChunks 404
+
   # Cap request bodies (public API only accepts small JSON payloads)
   request_body {
     max_size 64KB
@@ -54,7 +58,7 @@
   }
 
   # Never cache /admin* or /api/admin/* at any edge or browser
-  @adminPaths path /admin* /api/admin/*
+  @adminPaths path /admin* /api/admin /api/admin/*
   header @adminPaths >Cache-Control "private, no-store"
 
   # Prevent search engine indexing of /admin* and /api/* without exposing paths in robots.txt

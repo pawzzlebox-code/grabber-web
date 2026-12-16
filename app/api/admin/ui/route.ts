@@ -11,6 +11,11 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Not found' }, { status: 404, headers: NO_STORE })
   }
 
+  const secFetchSite = (req.headers.get('sec-fetch-site') || '').trim().toLowerCase()
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
+  }
+
   const { cfAccessOk, adminOk } = await authorizeAdminRequest(req)
   if (!cfAccessOk) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: NO_STORE })
@@ -24,8 +29,9 @@ export async function GET(req: NextRequest) {
     headers: {
       'Content-Type': 'application/javascript; charset=utf-8',
       'Cache-Control': 'private, no-store, max-age=0',
-      'Vary': 'Cookie',
+      'Vary': 'Cookie, CF-Access-Jwt-Assertion',
       'X-Content-Type-Options': 'nosniff',
+      'Cross-Origin-Resource-Policy': 'same-origin',
     },
   })
 }

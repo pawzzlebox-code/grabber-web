@@ -52,7 +52,7 @@ export default async function AdminPage() {
                 className="w-full h-10 px-3 text-xs inset-field focus:outline-none font-mono"
               />
             </label>
-            <p id="adm-err" hidden className="text-xs font-semibold text-danger flex items-center gap-1.5">
+            <p id="adm-err" hidden className="hidden text-xs font-semibold text-danger items-center gap-1.5">
               <AlertCircle size={14} /> <span id="adm-err-text" />
             </p>
             <button
@@ -65,7 +65,7 @@ export default async function AdminPage() {
             </button>
           </form>
         </div>
-        <script src="/api/admin/ui?v=auth" defer />
+        <script src="/api/admin/ui?v=auth" async />
       </div>
     )
   }
@@ -79,7 +79,7 @@ export default async function AdminPage() {
               <Shield size={14} /> Grabber Admin
             </span>
             <div className="flex items-center gap-2">
-              <span id="adm-note" hidden className="text-[10px] font-semibold text-success" />
+              <span id="adm-note" hidden className="hidden text-[10px] font-semibold text-success" />
               <button
                 id="adm-refresh"
                 type="button"
@@ -147,7 +147,7 @@ export default async function AdminPage() {
           </section>
 
           {/* Live System Health */}
-          <section id="adm-sys-section" hidden className="panel p-3.5 space-y-2.5">
+          <section id="adm-sys-section" hidden className="hidden panel p-3.5 space-y-2.5">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-bold uppercase tracking-wider text-text-primary">Live Server</h2>
               <span id="sys-meta" className="text-[10px] font-mono text-text-muted">
@@ -224,7 +224,7 @@ export default async function AdminPage() {
                   id="act-clear"
                   type="button"
                   hidden
-                  className="raised px-2 py-0.5 text-[10px] font-bold text-danger ml-1"
+                  className="hidden raised px-2 py-0.5 text-[10px] font-bold text-danger ml-1"
                   title="Clear activity log"
                 >
                   Clear
@@ -320,7 +320,7 @@ export default async function AdminPage() {
           </section>
         </main>
       </div>
-      <script src="/api/admin/ui?v=app" defer />
+      <script src="/api/admin/ui?v=app" async />
     </div>
   )
 }
