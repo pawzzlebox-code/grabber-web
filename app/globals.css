@@ -118,6 +118,38 @@ button:active:not(:disabled) {
   text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.4);
 }
 
+/* Primary raised CTA button (console blue bevel) — unmistakably the #1 action. */
+.raised-accent {
+  background: var(--accent) !important;
+  border: 3px solid !important;
+  border-color: #6ca0de #1b3f6e #1b3f6e #6ca0de !important;
+  border-radius: 0 !important;
+  color: #ffffff !important;
+  font-weight: 700;
+  text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.45);
+}
+.raised-accent:hover:not(:disabled) {
+  background: #3678ca !important;
+}
+.raised-accent:active:not(:disabled) {
+  border-color: #1b3f6e #6ca0de #6ca0de #1b3f6e !important;
+}
+.raised-accent:disabled {
+  background: #6c7a93 !important;
+  border-color: #8f9cb3 #363b46 #363b46 #8f9cb3 !important;
+  color: #d6dce8 !important;
+  opacity: 0.72;
+  text-shadow: none;
+}
+
+/* Compact pixel chip tag — supported platforms & inline URL platform badge. */
+.chip-tag {
+  background: var(--track);
+  border: 2px solid;
+  border-color: var(--lo) var(--hi) var(--hi) var(--lo);
+  color: #d8e0ef;
+}
+
 /* Toolbar strip (header) — raised bar, not a button. */
 .toolbar {
   background: var(--bg-surface-2);

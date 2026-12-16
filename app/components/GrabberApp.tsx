@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   ClipboardPaste, Download, Loader, AlertCircle,
-  X, Settings, RefreshCw, Bug, Share
+  X, Settings, RefreshCw, Bug, Share, Clock, Smartphone, Sliders
 } from 'lucide-react'
 import { isWebCodecsSupported } from '@/lib/webcodecs-processor'
 import { runWorker } from '@/lib/webcodecs-client'
@@ -88,6 +88,57 @@ const DMCA_EMAIL = (process.env.NEXT_PUBLIC_DMCA_EMAIL || '').trim()
 function saveSettings(s: typeof defaultSettings) {
   if (typeof window !== 'undefined') localStorage.setItem('grabber-settings', JSON.stringify(s))
 }
+
+interface RecentLink {
+  url: string
+  title: string
+  platform?: string
+  at: number
+}
+
+const RECENT_STORAGE_KEY = 'grabber-recent-links'
+const MAX_RECENT_LINKS = 5
+
+function loadRecentLinks(): RecentLink[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(RECENT_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((x: any) => x && typeof x.url === 'string' && typeof x.title === 'string')
+      .slice(0, MAX_RECENT_LINKS)
+  } catch { return [] }
+}
+
+function saveRecentLinks(items: RecentLink[]) {
+  if (typeof window === 'undefined') return
+  try { localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(items.slice(0, MAX_RECENT_LINKS))) } catch {}
+}
+
+function detectPlatformBadge(rawUrl: string): { label: string; bg: string } | null {
+  const s = rawUrl.trim()
+  if (!s) return null
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`)
+    const h = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '')
+    if (h === 'youtu.be' || h.endsWith('youtube.com')) return { label: 'YT', bg: '#b8252a' }
+    if (h === 'x.com' || h.endsWith('.x.com') || h === 'twitter.com' || h.endsWith('.twitter.com') || h === 't.co') return { label: 'X', bg: '#14171a' }
+    if (h === 'instagram.com' || h.endsWith('.instagram.com')) return { label: 'IG', bg: '#a82c6f' }
+    if (h === 'tiktok.com' || h.endsWith('.tiktok.com')) return { label: 'TT', bg: '#161b22' }
+    if (h === 'reddit.com' || h.endsWith('.reddit.com') || h === 'redd.it') return { label: 'RD', bg: '#c84214' }
+    if (h === 'facebook.com' || h.endsWith('.facebook.com') || h === 'fb.watch') return { label: 'FB', bg: '#1f5aa8' }
+    if (h === 'twitch.tv' || h.endsWith('.twitch.tv')) return { label: 'TW', bg: '#6441a5' }
+    if (h === 'vimeo.com' || h.endsWith('.vimeo.com')) return { label: 'VM', bg: '#1986b5' }
+    if (h === 'soundcloud.com' || h.endsWith('.soundcloud.com')) return { label: 'SC', bg: '#c95610' }
+    if (/\.(jpe?g|png|webp|gif|heic|avif)$/i.test(u.pathname)) return { label: 'IMG', bg: '#2f6cb8' }
+    if (/\.(m3u8|mp4|webm|mov|mpd|ts)$/i.test(u.pathname)) return { label: 'MEDIA', bg: '#2f6cb8' }
+  } catch {}
+  return null
+}
+
+const PLATFORM_CHIPS = ['YouTube', 'X', 'Instagram', 'TikTok', 'Reddit', '+1800']
 
 function isVideoUrl(text: string): boolean {
   if (!text || text.length > 500) return false
@@ -469,6 +520,9 @@ export default function GrabberApp() {
   const [showSettings, setShowSettings] = useState(false)
   const [bugModal, setBugModal] = useState<{ url?: string; error?: string } | null>(null)
   const [showIosInstallTip, setShowIosInstallTip] = useState(false)
+  const [showShortcutModal, setShowShortcutModal] = useState(false)
+  const [activeTab, setActiveTab] = useState<'download' | 'editor'>('download')
+  const [recentLinks, setRecentLinks] = useState<RecentLink[]>([])
   const urlParamHandled = useRef(false)
   const [selectedFormats, setSelectedFormats] = useState<Record<string, string>>({})
   const lastClipboard = useRef('')
@@ -549,10 +603,38 @@ export default function GrabberApp() {
     }
   }, [])
 
-  // Load settings on mount
+  // Load settings & local recent links on mount
   useEffect(() => {
     setSettings(loadSettings())
+    setRecentLinks(loadRecentLinks())
   }, [])
+
+  const recordRecent = useCallback((rawUrl: string, title?: string) => {
+    const cleanUrl = rawUrl.trim()
+    if (!cleanUrl) return
+    const badge = detectPlatformBadge(cleanUrl)
+    let fallbackTitle = cleanUrl
+    try {
+      const u = new URL(cleanUrl)
+      fallbackTitle = u.hostname.replace(/^www\./, '') + (u.pathname !== '/' ? u.pathname : '')
+    } catch {}
+    const entry: RecentLink = {
+      url: cleanUrl,
+      title: (title || fallbackTitle).trim().slice(0, 90),
+      platform: badge?.label,
+      at: Date.now(),
+    }
+    setRecentLinks(prev => {
+      const next = [entry, ...prev.filter(item => item.url !== cleanUrl)].slice(0, MAX_RECENT_LINKS)
+      saveRecentLinks(next)
+      return next
+    })
+  }, [])
+
+  const clearRecentLinks = () => {
+    setRecentLinks([])
+    saveRecentLinks([])
+  }
 
   // While the settings sheet is open: lock the page behind it (otherwise
   // scrolling the sheet also scrolls the homepage) and close on Escape.
@@ -848,6 +930,7 @@ export default function GrabberApp() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start photo download')
       const newJob: PhotoJob = { id: data.id, url: u, status: 'downloading', files: [], startedAt: Date.now() }
+      recordRecent(u)
       photoServer.current[data.id] = { status: 'downloading', files: [] }
       setPhotoJobs(prev => [newJob, ...prev])
 
@@ -883,6 +966,7 @@ export default function GrabberApp() {
 
   const fetchInfo = useCallback(async (videoUrl: string) => {
     if (!videoUrl.trim()) return
+    setActiveTab('download')
     // Instagram post links (/p/) and direct image links go to gallery-dl.
     if (isInstagramPostUrl(videoUrl.trim()) || isImageLink(videoUrl.trim())) {
       startPhotoJob(videoUrl)
@@ -916,6 +1000,7 @@ export default function GrabberApp() {
         throw new Error('No downloadable videos found at this link.')
       }
       setVideos(vids)
+      recordRecent(trimmedUrl, vids[0]?.title || vids[0]?.uploader)
       const defaults: Record<string, string> = {}
       for (const v of vids) {
         defaults[v.id] = v.formats[0]?.formatId || 'b'
@@ -1469,11 +1554,19 @@ export default function GrabberApp() {
       {/* Invisible Turnstile bot check (renders nothing when site key is unset) */}
       <TurnstileGate />
 
-      {/* Toolbar — clean public console strip */}
+      {/* Toolbar — clean retro console strip */}
       <header className="w-full px-3 pt-3">
         <div className="toolbar flex items-center justify-between gap-2 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-primary">
-          <span className="py-1 text-text-muted">
-            No ads · {webCodecsSupported ? 'On-device encoder' : 'Direct download'}
+          <span className="py-1 inline-flex items-center gap-1.5 font-bold tracking-[0.12em]">
+            <span
+              className={`inline-block h-2 w-2 border border-subtle ${
+                loading || feed.some(e => e.kind === 'video' ? (e.dl.status !== 'done' && e.dl.status !== 'error') : !e.job.ready && e.job.status !== 'error')
+                  ? 'bg-[#d99b1e] animate-pulse'
+                  : 'bg-[#1e7c2c]'
+              }`}
+              aria-hidden
+            />
+            GRABBER.EXE
           </span>
           <button
             onClick={() => setShowSettings(!showSettings)}
@@ -1554,32 +1647,90 @@ export default function GrabberApp() {
 
       {/* Main content */}
       <main className="flex-1 px-4 py-5 w-full space-y-4">
-        {/* Hero — pixel wordmark + tagline */}
-        <div className="text-center pb-1">
+        {/* Hero — pixel wordmark */}
+        <div className="text-center pb-0.5">
           <PixelWordmark />
-          <p className="pixel-head text-[11px] font-bold uppercase tracking-[0.22em] mt-2">Paste a link to begin.</p>
         </div>
 
+        {/* Mode switcher — keeps Upload & Process 1 tap away without crowding downloads */}
+        <div className="grid grid-cols-2 gap-2" role="tablist" aria-label="Mode">
+          <button
+            role="tab"
+            aria-selected={activeTab === 'download'}
+            onClick={() => setActiveTab('download')}
+            className={`h-9 px-3 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
+              activeTab === 'download' ? 'raised-sel' : 'raised'
+            }`}
+          >
+            <Download size={13} /> Download
+          </button>
+          <button
+            role="tab"
+            aria-selected={activeTab === 'editor'}
+            onClick={() => setActiveTab('editor')}
+            className={`h-9 px-3 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${
+              activeTab === 'editor' ? 'raised-sel' : 'raised'
+            }`}
+          >
+            <Sliders size={13} /> Local Editor
+          </button>
+        </div>
+
+        {activeTab === 'editor' ? (
+          <UploadPanel />
+        ) : (
+        <>
         {/* URL Input */}
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           <div className="flex gap-2">
-            <input
-              ref={inputRef}
-              type="url"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && fetchInfo(url)}
-              placeholder='Paste a video or post URL...'
-              className="flex-1 h-10 inset-field px-4 text-sm outline-none transition-colors"
-            />
-            {/* Paste — ghost icon button */}
+            <div className="relative flex-1 min-w-0">
+              <input
+                ref={inputRef}
+                type="url"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && fetchInfo(url)}
+                placeholder='Paste a video or post URL...'
+                className={`w-full h-10 inset-field pl-3.5 text-sm outline-none transition-colors ${
+                  url.trim() ? 'pr-20' : 'pr-3.5'
+                }`}
+              />
+              {url.trim() && (
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                  {(() => {
+                    const badge = detectPlatformBadge(url)
+                    if (!badge) return null
+                    return (
+                      <span
+                        className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white leading-none"
+                        style={{ background: badge.bg }}
+                      >
+                        {badge.label}
+                      </span>
+                    )
+                  })()}
+                  <button
+                    type="button"
+                    onClick={() => { setUrl(''); inputRef.current?.focus() }}
+                    className="h-6 w-6 grid place-items-center text-[#9aa5bb] hover:text-white transition-colors"
+                    title="Clear URL"
+                    aria-label="Clear URL"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+            </div>
+            {/* One-tap Paste & Fetch */}
             <button
               onClick={handlePaste}
-              className="h-10 w-10 grid place-items-center raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-              title="Paste link"
-              aria-label="Paste link"
+              disabled={loading}
+              className="h-10 px-3 raised text-xs font-bold inline-flex items-center justify-center gap-1.5 flex-shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              title="Paste from clipboard and fetch"
+              aria-label="Paste link and fetch"
             >
-              <ClipboardPaste size={18} />
+              <ClipboardPaste size={15} />
+              <span>Paste</span>
             </button>
           </div>
 
@@ -1605,26 +1756,27 @@ export default function GrabberApp() {
           )}
 
           <div className="flex gap-2">
-            {/* Fetch — PRIMARY action: the first thing a visitor taps, so it
-                gets the solid accent treatment. */}
+            {/* Fetch — PRIMARY action: accented console-blue raised button */}
             <button
               onClick={() => fetchInfo(url)}
               disabled={!url.trim() || loading}
-              className="flex-1 h-10 px-4 raised text-sm transition-colors flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              className="flex-1 h-10 px-4 raised-accent text-sm transition-colors flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
             >
               {loading ? <Loader size={16} className="animate-spin" /> : <Download size={16} />}
               {loading ? 'Fetching…' : 'Fetch'}
             </button>
-            {/* Reload — ghost icon button */}
-            <button
-              onClick={handleReload}
-              disabled={loading}
-              className="h-10 w-10 grid place-items-center raised disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-              title="Start over — clear & paste new link"
-              aria-label="Start over — clear and paste new link"
-            >
-              <RefreshCw size={18} />
-            </button>
+            {/* Reload — only shown once there is active state to clear */}
+            {(url.trim() || videos.length > 0 || feed.length > 0) && (
+              <button
+                onClick={handleReload}
+                disabled={loading}
+                className="h-10 w-10 grid place-items-center raised disabled:opacity-40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                title="Start over — clear & paste new link"
+                aria-label="Start over — clear and paste new link"
+              >
+                <RefreshCw size={17} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -1660,15 +1812,6 @@ export default function GrabberApp() {
               <X size={14} />
             </button>
           </div>
-        )}
-
-        {/* Upload & Process — the local-file counterpart to the URL box above.
-            Hidden once a URL fetch is in play so the two flows never compete
-            for attention. */}
-        {videos.length === 0 && !loading && (
-          <>
-            <UploadPanel />
-          </>
         )}
 
         {/* Skeleton while fetching — a ghost of the result card so the wait
@@ -2029,32 +2172,86 @@ export default function GrabberApp() {
           </div>
         )}
 
-        {/* Empty state */}
+        {/* Clean idle area: compact platform chips + recent links + iPhone tip */}
         {videos.length === 0 && !loading && feed.length === 0 && (
-          <div className="text-center py-8 space-y-3">
-            <Download size={36} strokeWidth={1.5} className="mx-auto text-[#f4f5f7]" style={{ filter: 'drop-shadow(1.5px 1.5px 0 #22262e)' }} />
-            <p className="pixel-head text-sm font-bold uppercase tracking-[0.14em]">
-              Paste a link to get started
-            </p>
-            <p className="text-xs text-[#d3d7de]">
-              Videos, audio, photos &amp; carousels from YouTube, Instagram, X, TikTok and 1800+ sites
-            </p>
-            <p className="text-[11px] text-[#aebfd8]">
-              Free · No ads · Max 500 MB / 45 min · Files auto-delete after download
-            </p>
-            {settings.autoDetect && (
-              <p className="text-xs text-[#aebfd8]">
-                Clipboard auto-detection is on
-              </p>
+          <div className="space-y-4 pt-1">
+            {/* Supported platform chips */}
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {PLATFORM_CHIPS.map((name) => (
+                <span
+                  key={name}
+                  className="chip-tag px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                >
+                  {name}
+                </span>
+              ))}
+            </div>
+
+            {/* Local recent history (last 5 fetched links in this browser) */}
+            {recentLinks.length > 0 && (
+              <div className="panel p-3 space-y-2 animate-fade-in">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-text-secondary">
+                    <Clock size={11} /> Recent
+                  </span>
+                  <button
+                    onClick={clearRecentLinks}
+                    className="text-[10px] font-bold uppercase tracking-wider text-text-muted hover:text-danger transition-colors"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {recentLinks.map((item) => (
+                    <button
+                      key={item.url}
+                      onClick={() => { setUrl(item.url); fetchInfo(item.url) }}
+                      className="w-full text-left inset-field px-2.5 py-2 flex items-center gap-2 hover:brightness-110 transition-all"
+                      style={{ textTransform: 'none', letterSpacing: 'normal' }}
+                    >
+                      {item.platform && (
+                        <span className="px-1.5 py-0.5 bg-accent text-white text-[9px] font-bold uppercase flex-shrink-0">
+                          {item.platform}
+                        </span>
+                      )}
+                      <span className="text-xs text-[#e5eaf3] truncate flex-1">{item.title}</span>
+                      <Download size={12} className="text-[#8fa3c2] flex-shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
+
+            {/* Compact iPhone / Shortcut tip card */}
+            <button
+              type="button"
+              onClick={() => setShowShortcutModal(true)}
+              className="w-full panel px-3.5 py-2.5 flex items-center gap-2.5 text-left hover:brightness-[1.03] transition-all"
+              style={{ textTransform: 'none', letterSpacing: 'normal' }}
+            >
+              <Smartphone size={16} className="text-accent flex-shrink-0" />
+              <div className="flex-1 min-w-0">
+                <p className="text-xs font-bold text-text-primary">Save straight to iPhone Photos</p>
+                <p className="text-[11px] text-text-secondary truncate">
+                  Add to Home Screen or set up the 1-tap Share Sheet Shortcut →
+                </p>
+              </div>
+            </button>
           </div>
+        )}
+        </>
         )}
       </main>
 
-      {/* Quiet, non-corporate footer */}
+      {/* Clean minimal footer */}
       <footer className="w-full px-3 pb-3 pt-1">
         <div className="toolbar flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[10px] text-text-muted">
-          <span>No ads, no trackers · Ephemeral storage</span>
+          <button
+            onClick={() => setShowShortcutModal(true)}
+            className="text-text-secondary hover:text-accent transition-colors inline-flex items-center gap-1 font-semibold uppercase tracking-wider"
+          >
+            <Smartphone size={11} /> iPhone Shortcut
+          </button>
           <div className="flex items-center gap-3 font-semibold uppercase tracking-wider">
             <button
               onClick={() => setBugModal({ url: url.trim() || undefined, error: error || undefined })}
@@ -2080,6 +2277,46 @@ export default function GrabberApp() {
           </div>
         </div>
       </footer>
+
+      {/* iPhone / Home Screen + Share Sheet Shortcut modal */}
+      {showShortcutModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm animate-backdrop-in" onClick={() => setShowShortcutModal(false)} />
+          <div className="relative w-full max-w-sm panel p-4 space-y-3 animate-fade-in">
+            <div className="flex items-center justify-between">
+              <p className="pixel-head text-xs font-bold uppercase tracking-[0.2em]">iPhone Quick Setup</p>
+              <button
+                onClick={() => setShowShortcutModal(false)}
+                className="h-7 w-7 grid place-items-center raised text-text-primary"
+                aria-label="Close"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="space-y-2.5 text-xs text-text-primary">
+              <div className="inset-field p-2.5 space-y-1 text-[#dfe5f0]">
+                <p className="font-bold text-white uppercase tracking-wider text-[10px]">1. Use like an App</p>
+                <p>In Safari, tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</p>
+              </div>
+              <div className="inset-field p-2.5 space-y-1.5 text-[#dfe5f0]">
+                <p className="font-bold text-white uppercase tracking-wider text-[10px]">2. 1-Tap Share Sheet Shortcut</p>
+                <p>Open Apple <strong>Shortcuts</strong> → <strong>+</strong> → enable <strong>Show in Share Sheet</strong> (URLs):</p>
+                <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-[#b9c5db]">
+                  <li>Add <strong>URL Encode</strong> (Input: Shortcut Input)</li>
+                  <li>Add <strong>Open URLs</strong> → <code className="text-white">https://downloadanyvideo.click/?url=</code> + <em>URL Encoded Text</em></li>
+                </ol>
+                <p className="text-[11px] text-[#9eb2d4]">Then tap Share → Grabber on any X, IG, or YouTube post to auto-fetch.</p>
+              </div>
+            </div>
+            <button
+              onClick={() => setShowShortcutModal(false)}
+              className="w-full h-9 raised-accent text-xs"
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
 
       {bugModal && (
         <BugReportModal
