@@ -168,12 +168,12 @@ function buildTestMp4Blob(opts?: {
     const p = new Uint8Array(84)
     const dv = new DataView(p.buffer)
     p[3] = 3 // track_enabled | track_in_movie
-    // Identity matrix at offset 36: a=1.0 (0x00010000), d=1.0 (0x00010000), w=1.0 (0x40000000)
-    dv.setInt32(36, 0x00010000, false)
-    dv.setInt32(36 + 16, 0x00010000, false)
-    dv.setInt32(36 + 32, 0x40000000, false)
-    dv.setUint32(72, Math.round(w * 65536), false)
-    dv.setUint32(76, Math.round(h * 65536), false)
+    // ISO 14496-12 v0 matrix starts at offset 40; width/height at 76/80
+    dv.setInt32(40, 0x00010000, false)
+    dv.setInt32(40 + 16, 0x00010000, false)
+    dv.setInt32(40 + 32, 0x40000000, false)
+    dv.setUint32(76, Math.round(w * 65536), false)
+    dv.setUint32(80, Math.round(h * 65536), false)
     return mp4Box('tkhd', p)
   }
 

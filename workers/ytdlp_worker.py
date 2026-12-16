@@ -141,6 +141,35 @@ def pick_source_address(prefix_str=None):
         return None
 
 
+def host_supports_ipv6(url):
+    """Return True if the URL's hostname resolves at least one AF_INET6 (AAAA) record.
+
+    Prevents binding an IPv6 source_address against IPv4-only hosts (e.g. TikTok
+    / Akamai IPv4 POPs), which would fail in curl_cffi with CURLE_INTERFACE_FAILED (45).
+    """
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or '').strip()
+        if not host:
+            return False
+        infos = socket.getaddrinfo(host, 443, socket.AF_INET6, socket.SOCK_STREAM)
+        return bool(infos)
+    except Exception:
+        return False
+
+
+def is_ipv6_bind_mismatch(err):
+    """Detect mid-extraction redirect from a dual-stack page to an IPv4-only CDN."""
+    msg = str(err).lower()
+    return any(s in msg for s in (
+        'could not bind to',
+        'curl: (45)',
+        'cannot assign requested address',
+        'address family not supported',
+        'network is unreachable',
+    ))
+
+
 def is_youtube_url(url):
     try:
         from urllib.parse import urlparse
@@ -307,7 +336,7 @@ def run_download(cmd):
     src_ip = None
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
-    else:
+    elif host_supports_ipv6(cmd.get('url') or ''):
         src_ip = pick_source_address()
         if src_ip:
             opts['source_address'] = src_ip
@@ -324,40 +353,47 @@ def run_download(cmd):
 
     emit({'type': 'status', 'job_id': ctx.job_id, 'message': 'Extracting...'})
 
-    with YoutubeDL(opts) as ydl:
-        # With ignoreerrors on, yt-dlp reports a failed extraction (still
-        # printed to stderr as before) and then returns nothing, so its reason
-        # — e.g. Instagram's "redirected to the login page … rate-limit" —
-        # never reached the caller. Keep the last one: the Node side retries
-        # Instagram with cookies on exactly that wording, and it's what the
-        # user should see if every attempt fails.
-        errors = []
-        report_error = ydl.report_error
+    def _exec_download(active_opts):
+        ctx.final_filepath = None
+        with YoutubeDL(active_opts) as ydl:
+            errors = []
+            report_error = ydl.report_error
 
-        def remember_error(message, *args, **kwargs):
-            errors.append(str(message))
-            return report_error(message, *args, **kwargs)
+            def remember_error(message, *args, **kwargs):
+                errors.append(str(message))
+                return report_error(message, *args, **kwargs)
 
-        ydl.report_error = remember_error
-        info = ydl.extract_info(cmd['url'], download=True)
-        # Prefer the post_hook-captured path (post-merge); fall back to
-        # requested_downloads or prepare_filename.
-        filepath = ctx.final_filepath
-        if not filepath:
-            requested = (info or {}).get('requested_downloads') or []
-            if requested:
-                filepath = requested[0].get('filepath') or requested[0].get('_filename')
-        if not filepath and info:
-            filepath = ydl.prepare_filename(info)
-        # With ignoreerrors on, yt-dlp can finish "successfully" having saved
-        # nothing at all. Only call it done if a real file landed on disk.
-        if not filepath or not os.path.exists(filepath):
-            if errors:
-                # Drop yt-dlp's "Use --cookies-from-browser …" advice: it's
-                # for CLI users, and the server handles cookies itself.
-                raise Exception(errors[-1].split(' Use --cookies')[0].strip())
-            raise Exception('yt-dlp produced no downloadable file for this URL')
-        emit({'type': 'done', 'job_id': ctx.job_id, 'filepath': filepath})
+            ydl.report_error = remember_error
+            info = ydl.extract_info(cmd['url'], download=True)
+            filepath = ctx.final_filepath
+            if not filepath:
+                requested = (info or {}).get('requested_downloads') or []
+                if requested:
+                    filepath = requested[0].get('filepath') or requested[0].get('_filename')
+            if not filepath and info:
+                filepath = ydl.prepare_filename(info)
+            if not filepath or not os.path.exists(filepath):
+                if errors:
+                    if active_opts.get('source_address') and any(is_ipv6_bind_mismatch(e) for e in errors):
+                        raise RuntimeError(errors[-1])
+                    raise Exception(errors[-1].split(' Use --cookies')[0].strip())
+                raise Exception('yt-dlp produced no downloadable file for this URL')
+            return filepath
+
+    try:
+        filepath = _exec_download(opts)
+    except Exception as e:
+        if opts.get('source_address') and is_ipv6_bind_mismatch(e):
+            retry_opts = dict(opts)
+            retry_opts.pop('source_address', None)
+            if yt:
+                ext_args = build_extractor_args(source_address=None)
+                if ext_args:
+                    retry_opts['extractor_args'] = ext_args
+            filepath = _exec_download(retry_opts)
+        else:
+            raise
+    emit({'type': 'done', 'job_id': ctx.job_id, 'filepath': filepath})
 
 
 def run_extract_info(cmd):
@@ -390,7 +426,7 @@ def run_extract_info(cmd):
     src_ip = None
     if cmd.get('proxy'):
         opts['proxy'] = cmd['proxy']
-    else:
+    elif host_supports_ipv6(url):
         src_ip = pick_source_address()
         if src_ip:
             opts['source_address'] = src_ip
@@ -402,11 +438,25 @@ def run_extract_info(cmd):
     if hdrs:
         opts['http_headers'] = hdrs
 
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(cmd['url'], download=False)
-        # sanitize_info strips non-JSON-serializable internals.
-        info = ydl.sanitize_info(info)
-        emit({'type': 'info', 'job_id': cmd.get('job_id'), 'info': info})
+    def _exec_info(active_opts):
+        with YoutubeDL(active_opts) as ydl:
+            raw_info = ydl.extract_info(cmd['url'], download=False)
+            return ydl.sanitize_info(raw_info)
+
+    try:
+        info = _exec_info(opts)
+    except Exception as e:
+        if opts.get('source_address') and is_ipv6_bind_mismatch(e):
+            retry_opts = dict(opts)
+            retry_opts.pop('source_address', None)
+            if yt:
+                ext_args = build_extractor_args(source_address=None)
+                if ext_args:
+                    retry_opts['extractor_args'] = ext_args
+            info = _exec_info(retry_opts)
+        else:
+            raise
+    emit({'type': 'info', 'job_id': cmd.get('job_id'), 'info': info})
 
 
 def main():

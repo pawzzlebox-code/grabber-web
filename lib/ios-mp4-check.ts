@@ -381,10 +381,14 @@ function checkMoovBuffer(moov: Uint8Array): boolean {
     const mdia = trakChildren.find((b) => b.type === 'mdia')
     if (!tkhd || !mdia) return false
 
-    // Parse tkhd dimensions & transformation matrix
+    // Parse tkhd (ISO/IEC 14496-12 §8.3.2.2):
+    // v0: 4(ver/flags) + 4(ctime) + 4(mtime) + 4(id) + 4(res) + 4(dur) + 8(res) + 2(layer) + 2(alt) + 2(vol) + 2(res) = 40 -> matrix[36] -> width(4) + height(4) = 84
+    // v1: 4(ver/flags) + 8(ctime) + 8(mtime) + 4(id) + 4(res) + 8(dur) + 8(res) + 2(layer) + 2(alt) + 2(vol) + 2(res) = 52 -> matrix[36] -> width(4) + height(4) = 96
     if (tkhd.contentEnd - tkhd.contentStart < 84) return false
     const tkhdVer = moov[tkhd.contentStart]
-    const matrixOffset = tkhd.contentStart + (tkhdVer === 1 ? 48 : 36)
+    const minTkhdLen = tkhdVer === 1 ? 96 : 84
+    if (tkhd.contentEnd - tkhd.contentStart < minTkhdLen) return false
+    const matrixOffset = tkhd.contentStart + (tkhdVer === 1 ? 52 : 40)
     const widthOffset = matrixOffset + 36
     if (widthOffset + 8 > tkhd.contentEnd) return false
 
@@ -439,7 +443,9 @@ function checkMoovBuffer(moov: Uint8Array): boolean {
 
       // Reject container-level anamorphic tkhd width/height mismatch
       if (tkhdWidth > 0 && tkhdHeight > 0) {
-        if (Math.abs(tkhdWidth - codedW) > 1 || Math.abs(tkhdHeight - codedH) > 1) return false
+        const directMatch = Math.abs(tkhdWidth - codedW) <= 1 && Math.abs(tkhdHeight - codedH) <= 1
+        const rotatedMatch = Math.abs(mB) > 0.9 && Math.abs(tkhdWidth - codedH) <= 1 && Math.abs(tkhdHeight - codedW) <= 1
+        if (!directMatch && !rotatedMatch) return false
       }
 
       // Check sample count > 0
