@@ -22,6 +22,7 @@ import {
   resetTurnstileSession,
 } from '@/lib/turnstile-client'
 import { noiseTile } from '@/lib/scan-noise'
+import { extractLoadedBuildChunk, hasNewerStandaloneBuild } from '@/lib/pwa-update'
 
 interface VideoInfo {
   id: string
@@ -873,6 +874,89 @@ export default function GrabberApp() {
     setShowIosInstallTip(false)
     try { localStorage.setItem('grabber-a2hs-dismissed', '1') } catch {}
   }
+
+  // Silent auto-update for iOS/Android standalone Home Screen PWAs (which have no
+  // browser reload button and stay suspended across deploys). Only runs when the
+  // user resumes an idle standalone session with no active jobs or typed URL.
+  const standaloneIdleRef = useRef(true)
+  standaloneIdleRef.current =
+    downloads.length === 0 &&
+    photoJobs.length === 0 &&
+    videos.length === 0 &&
+    !loading &&
+    activeTab === 'download' &&
+    !url.trim()
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const standalone =
+      Boolean((navigator as any).standalone) ||
+      window.matchMedia?.('(display-mode: standalone)').matches
+    if (!standalone) return
+
+    let disposed = false
+    let hiddenAt = 0
+    let lastCheckedAt = 0
+    let checking = false
+
+    const checkForUpdate = async (force = false) => {
+      if (disposed || checking || !standaloneIdleRef.current) return
+      const now = Date.now()
+      if (!force && now - lastCheckedAt < 2 * 60 * 1000) return
+      // Guard against reload loops if a proxy/CDN serves an unexpected page
+      try {
+        const prevReload = parseInt(sessionStorage.getItem('grabber-pwa-reloaded-at') || '0', 10)
+        if (Number.isFinite(prevReload) && now - prevReload < 60_000) return
+      } catch {}
+
+      const currentChunk = extractLoadedBuildChunk(document.scripts)
+      if (!currentChunk) return
+
+      checking = true
+      lastCheckedAt = now
+      try {
+        const res = await fetch('/', {
+          cache: 'no-cache',
+          credentials: 'same-origin',
+          headers: { Accept: 'text/html' },
+        })
+        if (!res.ok || disposed || !standaloneIdleRef.current) return
+        const html = await res.text()
+        if (!disposed && standaloneIdleRef.current && hasNewerStandaloneBuild(currentChunk, html)) {
+          try { sessionStorage.setItem('grabber-pwa-reloaded-at', String(Date.now())) } catch {}
+          window.location.reload()
+        }
+      } catch {
+        // Offline or transient network error — stay on current build
+      } finally {
+        checking = false
+      }
+    }
+
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now()
+        return
+      }
+      const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0
+      hiddenAt = 0
+      if (awayMs >= 30_000) {
+        void checkForUpdate()
+      }
+    }
+
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) void checkForUpdate(true)
+    }
+
+    document.addEventListener('visibilitychange', onVisChange)
+    window.addEventListener('pageshow', onPageShow)
+    return () => {
+      disposed = true
+      document.removeEventListener('visibilitychange', onVisChange)
+      window.removeEventListener('pageshow', onPageShow)
+    }
+  }, [])
 
   // Clipboard auto-detection
   useEffect(() => {

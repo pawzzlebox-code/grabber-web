@@ -23,6 +23,11 @@ import { canonicalizeCacheUrl } from '../lib/url-canonical.ts'
 import { parseSyndicationTweetPayload, parseVariantDimensions } from '../lib/twitter-fast.ts'
 import { AnalyticsStore, evaluatePlatformHealth } from '../lib/analytics.ts'
 import { isIosPhotosCompatibleMp4, parseAvcSpsForIos } from '../lib/ios-mp4-check.ts'
+import {
+  extractBuildChunkFromHtml,
+  extractLoadedBuildChunk,
+  hasNewerStandaloneBuild,
+} from '../lib/pwa-update.ts'
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -672,4 +677,35 @@ test('Review regressions: Desktop xferShare 0-100%, direct-CDN pre-done encode g
 
   const gateSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/TurnstileGate.tsx'), 'utf-8')
   assert.match(gateSrc, /if \(idx !== -1\) pendingRef\.current\.splice\(idx, 1\)\s+needsResetRef\.current = true\s+resolve\(null\)/)
+})
+
+test('iOS PWA resilience: TurnstileGate recovers dead scripts/stale iframes and pwa-update detects new builds safely', () => {
+  const gateSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/TurnstileGate.tsx'), 'utf-8')
+  assert.match(gateSrc, /injectFreshScript/)
+  assert.match(gateSrc, /destroyWidget/)
+  assert.match(gateSrc, /remountWidget/)
+  assert.match(gateSrc, /widgetAgeMs > STALE_WIDGET_MS/)
+  assert.match(gateSrc, /document\.addEventListener\('visibilitychange'/)
+  assert.match(gateSrc, /window\.addEventListener\('pageshow'/)
+  assert.match(gateSrc, /errorRetriesRef\.current < 1/)
+
+  const current = extractLoadedBuildChunk([
+    { src: 'https://downloadanyvideo.click/_next/static/chunks/webpack-abc123.js' },
+    { src: 'https://downloadanyvideo.click/_next/static/chunks/main-app-1111aaaa.js' },
+    { src: 'https://downloadanyvideo.click/_next/static/chunks/app/page-2222bbbb.js' },
+  ])
+  assert.equal(current, '/_next/static/chunks/app/page-2222bbbb.js')
+
+  const sameHtml = '<script src="/_next/static/chunks/app/page-2222bbbb.js"></script>'
+  const newerHtml = '<script src="/_next/static/chunks/app/page-3333cccc.js"></script>'
+  const errorHtml = '<html><body>502 Bad Gateway</body></html>'
+  const mainOnlyHtml = '<script src="/_next/static/chunks/main-app-9999dddd.js"></script>'
+
+  assert.equal(extractBuildChunkFromHtml(newerHtml), '/_next/static/chunks/app/page-3333cccc.js')
+  assert.equal(hasNewerStandaloneBuild(current, sameHtml), false)
+  assert.equal(hasNewerStandaloneBuild(current, newerHtml), true)
+  assert.equal(hasNewerStandaloneBuild(current, errorHtml), false)
+  // Never false-reload if chunk kinds don't match
+  assert.equal(hasNewerStandaloneBuild(current, mainOnlyHtml), false)
+  assert.equal(hasNewerStandaloneBuild(null, newerHtml), false)
 })
