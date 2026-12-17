@@ -8,7 +8,7 @@ import {
 } from 'lucide-react'
 import { isWebCodecsSupported } from '@/lib/webcodecs-support'
 import { isIosPhotosCompatibleMp4 } from '@/lib/ios-mp4-check'
-import { runWorker } from '@/lib/webcodecs-client'
+import { runWorker, runGifWorker } from '@/lib/webcodecs-client'
 import type { TweetCardMeta } from '@/lib/twitter-fast'
 import type { TweetCardRenderOptions } from '@/lib/tweet-card-renderer'
 import UploadPanel from './UploadPanel'
@@ -45,6 +45,7 @@ interface VideoInfo {
   uploader?: string
   uploadDate?: string // YYYYMMDD
   tweetCard?: TweetCardMeta
+  isGif?: boolean
 }
 
 interface DownloadJob {
@@ -76,6 +77,10 @@ interface DownloadJob {
   tweetCard?: TweetCardMeta
   // True when fileCache currently holds the rendered 9:16 Tweet Card MP4.
   tweetCardActive?: boolean
+  // True when the source X media is an animated_gif.
+  isGif?: boolean
+  // True when fileCache currently holds a real animated .gif (image/gif).
+  gifActive?: boolean
 }
 
 // Persist public user preferences in localStorage.
@@ -709,8 +714,10 @@ export default function GrabberApp() {
   const [saveEta, setSaveEta] = useState<Record<string, string>>({})
   const fileCache = useRef<Record<string, File>>({})
   // Preserves the original source MP4 for X jobs when the user renders a 9:16
-  // Tweet Card so they can switch back to the raw video with zero re-download.
+  // Tweet Card or animated GIF so switching formats takes zero re-downloads.
   const rawFileCache = useRef<Record<string, File>>({})
+  // Caches the encoded real animated .gif (image/gif) for X GIF jobs.
+  const gifFileCache = useRef<Record<string, File>>({})
   // iOS Safari leaks navigator.share state across calls — once a share throws
   // InvalidStateError the state is stuck until the tab reloads. Track whether
   // a share is currently in flight so repeat taps don't pile on, and detect
@@ -1428,6 +1435,7 @@ export default function GrabberApp() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start download')
 
+      const isGif = Boolean(video.isGif || formatLabel.startsWith('GIF'))
       const job: DownloadJob = {
         id: data.id,
         title: video.title,
@@ -1439,6 +1447,7 @@ export default function GrabberApp() {
         xferShare,
         startedAt: Date.now(),
         tweetCard: video.tweetCard,
+        ...(isGif ? { isGif: true } : {}),
       }
 
       setDownloads(prev => [job, ...prev])
@@ -1484,7 +1493,8 @@ export default function GrabberApp() {
               isTwitter = ios && (h === 'twitter.com' || h === 'x.com' || h === 't.co')
             } catch {}
             const wantAutoTweetCard = Boolean(settings.autoTweetCard && video.tweetCard && webCodecsSupported)
-            const needsWebCodecs = wantAutoTweetCard || settings.verticalPad || needsCodecTranscode || isTwitter
+            const wantAutoGif = Boolean(isGif && !wantAutoTweetCard && !settings.verticalPad && webCodecsSupported)
+            const needsWebCodecs = wantAutoTweetCard || wantAutoGif || settings.verticalPad || needsCodecTranscode || isTwitter
             const runOnDevice = webCodecsSupported && needsWebCodecs
             const fileBytes = state.fileSize || 0
             const tooBigForMemory = fileBytes > MAX_INMEMORY_BYTES
@@ -1498,6 +1508,7 @@ export default function GrabberApp() {
                 wantAutoTweetCard && video.tweetCard
                   ? { meta: video.tweetCard, showStats: settings.tweetCardStats, translate: settings.translateTweetCard, expandLongText: settings.expandTweetText }
                   : undefined,
+                wantAutoGif,
               )
             } else if (!tooBigForMemory && canMobileShareFiles()) {
               prefetchFile(data.id, state.fileName)
@@ -1542,6 +1553,7 @@ export default function GrabberApp() {
     const id = `direct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
     const ac = new AbortController()
     cancelHandles.current[id] = { stop: () => {}, abort: ac }
+    const isGif = Boolean(video.isGif || formatLabel.startsWith('GIF') || directUrl.includes('/tweet_video/'))
     const job: DownloadJob = {
       id,
       title: video.title,
@@ -1553,6 +1565,7 @@ export default function GrabberApp() {
       direct: true,
       startedAt: Date.now(),
       tweetCard: video.tweetCard,
+      ...(isGif ? { isGif: true } : {}),
     }
     setDownloads(prev => [job, ...prev])
 
@@ -1586,26 +1599,49 @@ export default function GrabberApp() {
     // the card never flashes premature "Ready" / "Save file" (404 window) while
     // `isIosPhotosCompatibleMp4` or WebCodecs `processOnDevice` is still running.
     const wantAutoTweetCard = Boolean(settings.autoTweetCard && video.tweetCard && canProcess)
+    const wantAutoGif = Boolean(isGif && !wantAutoTweetCard && !settings.verticalPad && canProcess)
     const needsProcess = canProcess && (
       wantAutoTweetCard ||
+      wantAutoGif ||
       settings.verticalPad ||
       (isIOS() && !(await isIosPhotosCompatibleMp4(blob)))
     )
     if (ac.signal.aborted) return
 
     if (needsProcess) {
-      if (video.tweetCard) {
+      if (video.tweetCard || isGif) {
         rawFileCache.current[id] = new File([blob], name, { type: 'video/mp4' })
       }
       setInstantProgress(prev => ({
         ...prev,
-        [id]: { pct: 0, stage: wantAutoTweetCard ? 'Rendering Tweet Card...' : 'Starting device encoder...' },
+        [id]: {
+          pct: 0,
+          stage: wantAutoTweetCard
+            ? 'Rendering Tweet Card...'
+            : wantAutoGif
+              ? 'Converting to GIF...'
+              : 'Starting device encoder...',
+        },
       }))
       setDownloads(prev => prev.map(d => d.id !== id ? d : {
         ...d, status: 'done' as const, percent: 100, speed: '', eta: '', fileName: name,
       }))
       const encStart = performance.now()
       try {
+        if (wantAutoGif) {
+          await encodeGifOnDevice(id, blob, name, ac.signal)
+          if (ac.signal.aborted) return
+          sendClientTelemetry(
+            'webcodecs',
+            true,
+            video.url,
+            `${formatLabel} · ${sizeMb}MiB (${avgSpeed}) · real gif`,
+            performance.now() - encStart,
+          )
+          haptic([15, 40, 15])
+          maybeShowIosInstallTip()
+          return
+        }
         const resolvedCard = wantAutoTweetCard && video.tweetCard
           ? await resolveEnrichedTweetCard(video.url, video.tweetCard, ac.signal)
           : undefined
@@ -1748,10 +1784,57 @@ export default function GrabberApp() {
     if (signal?.aborted) return
 
     const outName = name.replace(/\.[^.]+$/, '') + (tweetCard ? '_tweetcard.mp4' : '_processed.mp4')
-    fileCache.current[id] = new File([processed], outName, { type: 'video/mp4' })
+    const outFile = new File([processed], outName, { type: 'video/mp4' })
+    fileCache.current[id] = outFile
     setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
     setFileReady(prev => ({ ...prev, [id]: true }))
-    setDownloads(prev => prev.map(d => d.id === id ? { ...d, tweetCardActive: Boolean(tweetCard) } : d))
+    setDownloads(prev => prev.map(d => d.id === id ? {
+      ...d,
+      tweetCardActive: Boolean(tweetCard),
+      gifActive: false,
+      fileName: outName,
+      totalSize: `${(outFile.size / 1048576).toFixed(2)}MiB`,
+    } : d))
+    delete cancelHandles.current[id]
+  }
+
+  // Convert an X GIF's silent MP4 into a real looping animated .gif (image/gif)
+  // privately on-device so iPhone Photos saves it to the Animated album and X
+  // reposts it as a native GIF rather than a regular video.
+  const encodeGifOnDevice = async (
+    id: string,
+    rawBlob: Blob,
+    name: string,
+    signal?: AbortSignal,
+  ) => {
+    setInstantProgress(prev => ({
+      ...prev,
+      [id]: { pct: 0, stage: 'Converting to GIF...' },
+    }))
+    const handle = runGifWorker(
+      rawBlob,
+      (pct, stage) => {
+        setInstantProgress(prev => ({ ...prev, [id]: { pct, stage } }))
+      },
+    )
+    const existingHandle = cancelHandles.current[id] || { stop: () => {} }
+    cancelHandles.current[id] = { ...existingHandle, worker: handle }
+    const gifBlob = await handle.promise
+    if (signal?.aborted) return
+
+    const gifName = name.replace(/\.[^.]+$/, '') + '.gif'
+    const gifFile = new File([gifBlob], gifName, { type: 'image/gif' })
+    gifFileCache.current[id] = gifFile
+    fileCache.current[id] = gifFile
+    setInstantProgress(prev => { const n = { ...prev }; delete n[id]; return n })
+    setFileReady(prev => ({ ...prev, [id]: true }))
+    setDownloads(prev => prev.map(d => d.id === id ? {
+      ...d,
+      gifActive: true,
+      tweetCardActive: false,
+      fileName: gifName,
+      totalSize: `${(gifFile.size / 1048576).toFixed(2)}MiB`,
+    } : d))
     delete cancelHandles.current[id]
   }
 
@@ -1850,8 +1933,67 @@ export default function GrabberApp() {
     if (!raw) return
     fileCache.current[dl.id] = raw
     setFileReady(prev => ({ ...prev, [dl.id]: true }))
-    setDownloads(prev => prev.map(d => d.id === dl.id ? { ...d, tweetCardActive: false } : d))
+    setDownloads(prev => prev.map(d => d.id === dl.id ? {
+      ...d,
+      tweetCardActive: false,
+      gifActive: false,
+      fileName: raw.name,
+      totalSize: `${(raw.size / 1048576).toFixed(2)}MiB`,
+    } : d))
     haptic(10)
+  }
+
+  const handleRestoreGif = async (dl: DownloadJob) => {
+    const cachedGif = gifFileCache.current[dl.id]
+    if (cachedGif) {
+      fileCache.current[dl.id] = cachedGif
+      setFileReady(prev => ({ ...prev, [dl.id]: true }))
+      setDownloads(prev => prev.map(d => d.id === dl.id ? {
+        ...d,
+        gifActive: true,
+        tweetCardActive: false,
+        fileName: cachedGif.name,
+        totalSize: `${(cachedGif.size / 1048576).toFixed(2)}MiB`,
+      } : d))
+      haptic(10)
+      return
+    }
+    const raw = rawFileCache.current[dl.id] || fileCache.current[dl.id]
+    if (!raw || !webCodecsSupported) return
+    if (!rawFileCache.current[dl.id]) rawFileCache.current[dl.id] = raw
+    const ac = new AbortController()
+    cancelHandles.current[dl.id] = { stop: () => {}, abort: ac }
+    try {
+      await encodeGifOnDevice(dl.id, raw, raw.name || `${(dl.title || 'gif').slice(0, 80)}.mp4`, ac.signal)
+      haptic([15, 40, 15])
+    } catch (err: any) {
+      if (ac.signal.aborted || err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
+      setInstantProgress(prev => { const n = { ...prev }; delete n[dl.id]; return n })
+      delete cancelHandles.current[dl.id]
+      setError(`Could not convert to GIF: ${err?.message || 'encoder error'}`)
+    }
+  }
+
+  const handleSwitchToMp4 = async (dl: DownloadJob) => {
+    const raw = rawFileCache.current[dl.id]
+    if (!raw) return
+    // On iPhone, X GIF MP4s are `iso5` audio-less files that Photos rejects unless
+    // transcoded to standard isom MP4 first; desktop can save the raw MP4 instantly.
+    if (isIOS() && webCodecsSupported && !(await isIosPhotosCompatibleMp4(raw))) {
+      const ac = new AbortController()
+      cancelHandles.current[dl.id] = { stop: () => {}, abort: ac }
+      try {
+        await processOnDevice(dl.id, raw, raw.name, false, ac.signal)
+        haptic(10)
+      } catch (err: any) {
+        if (ac.signal.aborted || err?.name === 'AbortError' || /cancel/i.test(err?.message || '')) return
+        setInstantProgress(prev => { const n = { ...prev }; delete n[dl.id]; return n })
+        delete cancelHandles.current[dl.id]
+        handleRestoreOriginal(dl)
+      }
+      return
+    }
+    handleRestoreOriginal(dl)
   }
 
   // Fetch raw video from server, then process locally via WebCodecs worker.
@@ -1860,6 +2002,7 @@ export default function GrabberApp() {
     fileName: string,
     padTo9x16: boolean,
     tweetCard?: TweetCardRenderOptions,
+    wantGif?: boolean,
   ) => {
     const fileUrl = `/api/file/${id}`
     const name = fileName || 'video.mp4'
@@ -1908,7 +2051,7 @@ export default function GrabberApp() {
         return
       }
 
-      if (!padTo9x16 && !tweetCard && isIOS() && await isIosPhotosCompatibleMp4(rawBlob)) {
+      if (!padTo9x16 && !tweetCard && !wantGif && isIOS() && await isIosPhotosCompatibleMp4(rawBlob)) {
         if (ac.signal.aborted) return
         fileCache.current[id] = new File([rawBlob], name, { type: 'video/mp4' })
         setFileReady(prev => ({ ...prev, [id]: true }))
@@ -1917,8 +2060,12 @@ export default function GrabberApp() {
       }
       if (ac.signal.aborted) return
 
-      if (tweetCard) {
+      if (tweetCard || wantGif) {
         rawFileCache.current[id] = new File([rawBlob], name, { type: 'video/mp4' })
+      }
+      if (wantGif) {
+        await encodeGifOnDevice(id, rawBlob, name, ac.signal)
+        return
       }
       await processOnDevice(id, rawBlob, name, padTo9x16, ac.signal, tweetCard)
     } catch (err: any) {
@@ -1942,7 +2089,8 @@ export default function GrabberApp() {
     }
 
     const safeName = (cached.name || 'video.mp4').replace(/[^\w.\-]/g, '_').replace(/_+/g, '_')
-    const safeFile = new File([cached], safeName, { type: 'video/mp4' })
+    const mime = cached.type || (/\.gif$/i.test(safeName) ? 'image/gif' : 'video/mp4')
+    const safeFile = new File([cached], safeName, { type: mime })
 
     if (shareStateBroken.current) {
       handleDirectDownload(id, fileName)
@@ -2061,6 +2209,7 @@ export default function GrabberApp() {
     setFileReady({})
     fileCache.current = {}
     rawFileCache.current = {}
+    gifFileCache.current = {}
     autoTriggered.current = false
 
     // Try to read clipboard and auto-paste
@@ -2090,6 +2239,7 @@ export default function GrabberApp() {
     }
     delete fileCache.current[id]
     delete rawFileCache.current[id]
+    delete gifFileCache.current[id]
     setFileReady(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
     setSaveProgress(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
     setSaveSpeed(prev => { if (!(id in prev)) return prev; const n = { ...prev }; delete n[id]; return n })
@@ -2121,6 +2271,7 @@ export default function GrabberApp() {
     setFileReady(prev => { const n = { ...prev }; delete n[id]; return n })
     delete fileCache.current[id]
     delete rawFileCache.current[id]
+    delete gifFileCache.current[id]
 
     // 4. Update the download card — mark cancelled
     setDownloads(prev => prev.map(d => d.id === id ? {
@@ -2154,6 +2305,7 @@ export default function GrabberApp() {
       for (const id of terminalIds) {
         delete fileCache.current[id]
         delete rawFileCache.current[id]
+        delete gifFileCache.current[id]
         delete cancelHandles.current[id]
       }
       const drop = new Set(terminalIds)
@@ -2655,11 +2807,18 @@ export default function GrabberApp() {
                 : device ? {
                   mode: 'convert',
                   pct: device.pct,
-                  chip: scanChip(/tweet card/i.test(device.stage) ? 'Card' : 'Device', device.pct),
+                  chip: scanChip(
+                    /tweet card/i.test(device.stage)
+                      ? 'Card'
+                      : /gif/i.test(device.stage)
+                        ? 'GIF'
+                        : 'Device',
+                    device.pct,
+                  ),
                 }
                 : mergedPull ? { mode: 'download', pct: dlPct, chip: scanPct(dlPct) }
                 : prep !== undefined ? { mode: 'prepare', pct: prep, chip: scanChip('→ Phone', prep) }
-                : { mode: 'ready', pct: 100, chip: dl.tweetCardActive ? 'Card Ready' : 'Ready' }
+                : { mode: 'ready', pct: 100, chip: dl.tweetCardActive ? 'Card Ready' : dl.gifActive ? 'GIF Ready' : 'Ready' }
               return (
               <div
                 key={dl.id}
@@ -2703,7 +2862,7 @@ export default function GrabberApp() {
 
                     {dl.status === 'done' && !busy ? (
                       <p className="text-xs text-text-secondary mt-0.5">
-                        {dl.formatLabel}{dl.totalSize ? ` · ${dl.totalSize}` : ''}{dl.tweetCardActive ? ' · Tweet Card 9:16' : ''}
+                        {dl.formatLabel}{dl.totalSize ? ` · ${dl.totalSize}` : ''}{dl.tweetCardActive ? ' · Tweet Card 9:16' : dl.gifActive ? ' · Animated GIF' : dl.isGif ? ' · MP4' : ''}
                       </p>
                     ) : (
                       <p className="text-xs text-text-muted mt-0.5">{dl.formatLabel}</p>
@@ -2768,6 +2927,12 @@ export default function GrabberApp() {
                   const hasCardOption = Boolean(
                     dl.tweetCard && webCodecsSupported && !dl.directOnly && (fileReady[dl.id] || !dl.direct),
                   )
+                  const canSwitchGifMp4 = Boolean(dl.isGif && rawFileCache.current[dl.id])
+                  const hasSecondaryRow = hasCardOption || canSwitchGifMp4
+                  const shareCta = isIOS()
+                    ? (dl.gifActive ? 'Save GIF to Photos' : 'Save to Photos')
+                    : (dl.gifActive ? 'Share GIF' : 'Share')
+                  const fileCta = dl.gifActive ? 'Save GIF' : 'Save file'
                   return (
                     <div className="mt-3 space-y-2">
                       {dl.directOnly ? (
@@ -2783,38 +2948,51 @@ export default function GrabberApp() {
                           </p>
                         </div>
                       ) : canShare && fileReady[dl.id] ? (
-                        hasCardOption ? (
+                        hasSecondaryRow ? (
                           <>
                             <button
                               onClick={() => handleSaveToPhotos(dl.id, dl.fileName || 'download')}
                               className="w-full h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                             >
-                              {isIOS() ? 'Save to Photos' : 'Share'}
+                              {shareCta}
                             </button>
                             <div className="flex gap-2">
                               {dl.tweetCardActive && rawFileCache.current[dl.id] ? (
                                 <button
-                                  onClick={() => handleRestoreOriginal(dl)}
+                                  onClick={() => dl.isGif ? handleRestoreGif(dl) : handleRestoreOriginal(dl)}
                                   className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                                 >
                                   <RotateCcw size={13} />
-                                  <span>Original Video</span>
+                                  <span>{dl.isGif ? 'Back to GIF' : 'Original Video'}</span>
                                 </button>
                               ) : (
-                                <button
-                                  onClick={() => handleRenderTweetCard(dl)}
-                                  className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                                  title="Render this X video inside a 9:16 dark Tweet Card"
-                                >
-                                  <RectangleVertical size={13} />
-                                  <span>Tweet Card (9:16)</span>
-                                </button>
+                                <>
+                                  {hasCardOption && (
+                                    <button
+                                      onClick={() => handleRenderTweetCard(dl)}
+                                      className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                      title="Render this X post inside a 9:16 dark Tweet Card"
+                                    >
+                                      <RectangleVertical size={13} />
+                                      <span>Tweet Card (9:16)</span>
+                                    </button>
+                                  )}
+                                  {canSwitchGifMp4 && (
+                                    <button
+                                      onClick={() => dl.gifActive ? handleSwitchToMp4(dl) : handleRestoreGif(dl)}
+                                      className="h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                      title={dl.gifActive ? 'Switch to MP4 video instead of GIF' : 'Switch back to animated GIF'}
+                                    >
+                                      <span>{dl.gifActive ? 'MP4' : 'GIF'}</span>
+                                    </button>
+                                  )}
+                                </>
                               )}
                               <button
                                 onClick={() => handleDirectDownload(dl.id, dl.fileName || 'download')}
                                 className="h-9 w-9 grid place-items-center raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                                title="Save file"
-                                aria-label="Save file"
+                                title={fileCta}
+                                aria-label={fileCta}
                               >
                                 <Download size={15} />
                               </button>
@@ -2826,13 +3004,13 @@ export default function GrabberApp() {
                               onClick={() => handleSaveToPhotos(dl.id, dl.fileName || 'download')}
                               className="flex-1 h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                             >
-                              {isIOS() ? 'Save to Photos' : 'Share'}
+                              {shareCta}
                             </button>
                             <button
                               onClick={() => handleDirectDownload(dl.id, dl.fileName || 'download')}
                               className="h-10 w-10 grid place-items-center raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                              title="Save file"
-                              aria-label="Save file"
+                              title={fileCta}
+                              aria-label={fileCta}
                             >
                               <Download size={16} />
                             </button>
@@ -2851,27 +3029,42 @@ export default function GrabberApp() {
                             onClick={() => handleDirectDownload(dl.id, dl.fileName || 'download')}
                             className="w-full h-10 px-4 raised-accent text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
                           >
-                            Save file
+                            {fileCta}
                           </button>
-                          {hasCardOption && (
-                            dl.tweetCardActive && rawFileCache.current[dl.id] ? (
-                              <button
-                                onClick={() => handleRestoreOriginal(dl)}
-                                className="w-full h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                              >
-                                <RotateCcw size={13} />
-                                <span>Original Video</span>
-                              </button>
-                            ) : (
-                              <button
-                                onClick={() => handleRenderTweetCard(dl)}
-                                className="w-full h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-                                title="Render this X video inside a 9:16 dark Tweet Card"
-                              >
-                                <RectangleVertical size={13} />
-                                <span>Tweet Card (9:16)</span>
-                              </button>
-                            )
+                          {hasSecondaryRow && (
+                            <div className="flex gap-2">
+                              {dl.tweetCardActive && rawFileCache.current[dl.id] ? (
+                                <button
+                                  onClick={() => dl.isGif ? handleRestoreGif(dl) : handleRestoreOriginal(dl)}
+                                  className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                >
+                                  <RotateCcw size={13} />
+                                  <span>{dl.isGif ? 'Back to GIF' : 'Original Video'}</span>
+                                </button>
+                              ) : (
+                                <>
+                                  {hasCardOption && (
+                                    <button
+                                      onClick={() => handleRenderTweetCard(dl)}
+                                      className="flex-1 h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                      title="Render this X post inside a 9:16 dark Tweet Card"
+                                    >
+                                      <RectangleVertical size={13} />
+                                      <span>Tweet Card (9:16)</span>
+                                    </button>
+                                  )}
+                                  {canSwitchGifMp4 && (
+                                    <button
+                                      onClick={() => dl.gifActive ? handleSwitchToMp4(dl) : handleRestoreGif(dl)}
+                                      className="h-9 px-3 raised text-xs font-bold flex items-center justify-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                                      title={dl.gifActive ? 'Switch to MP4 video instead of GIF' : 'Switch back to animated GIF'}
+                                    >
+                                      <span>{dl.gifActive ? 'MP4' : 'GIF'}</span>
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
                           )}
                         </>
                       )}

@@ -73,3 +73,61 @@ export function runWorker(
     },
   }
 }
+
+export function runGifWorker(
+  videoBlob: Blob,
+  onProgress: (pct: number, stage: string) => void,
+  onLog?: (message: string) => void,
+): WorkerHandle {
+  const worker = new Worker(new URL('./webcodecs-worker.ts', import.meta.url), {
+    type: 'module',
+  })
+
+  let cancelled = false
+
+  const promise = new Promise<Blob>((resolve, reject) => {
+    const cleanup = () => {
+      try { worker.terminate() } catch {}
+    }
+
+    worker.onmessage = (event: MessageEvent<WorkerIncoming>) => {
+      if (cancelled) return
+      const msg = event.data
+      switch (msg.type) {
+        case 'progress':
+          try { onProgress(msg.pct, msg.stage) } catch {}
+          return
+        case 'log':
+          try { onLog?.(msg.message) } catch {}
+          return
+        case 'done':
+          cleanup()
+          resolve(msg.blob)
+          return
+        case 'error':
+          cleanup()
+          reject(new Error(msg.message))
+          return
+      }
+    }
+
+    worker.onerror = (err) => {
+      if (cancelled) return
+      cleanup()
+      reject(new Error(err.message || 'Worker error'))
+    }
+
+    worker.postMessage({
+      type: 'gif',
+      videoBlob,
+    })
+  })
+
+  return {
+    promise,
+    cancel: () => {
+      cancelled = true
+      try { worker.terminate() } catch {}
+    },
+  }
+}

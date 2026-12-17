@@ -55,6 +55,7 @@ export interface ParsedTwitterVideo {
   uploader?: string
   uploadDate?: string
   tweetCard?: TweetCardMeta
+  isGif?: boolean
 }
 
 const MAX_TWEET_TEXT_CHARS = 2000
@@ -379,6 +380,7 @@ export function parseSyndicationTweetPayload(
       uploader,
       uploadDate,
       tweetCard,
+      ...(isGif ? { isGif: true } : {}),
     })
   }
 

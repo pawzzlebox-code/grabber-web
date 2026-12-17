@@ -69,6 +69,8 @@ export interface VideoInfo {
   uploadDate?: string // yt-dlp upload_date, YYYYMMDD
   // Rich X/Twitter tweet metadata for 1-tap 9:16 Tweet Card video rendering.
   tweetCard?: TweetCardMeta
+  // True when X/Twitter reports the media as an animated_gif (stored as silent MP4).
+  isGif?: boolean
 }
 
 export interface DownloadJob {
@@ -688,6 +690,7 @@ function parseFxTwitterTweet(tw: any, tweetId: string, url: string): VideoInfo[]
       uploader,
       uploadDate,
       tweetCard: fxCard,
+      ...(isGif ? { isGif: true } : {}),
     })
   }
 

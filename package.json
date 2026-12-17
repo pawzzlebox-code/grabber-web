@@ -11,6 +11,7 @@
     "test:security": "node --test tests/security.test.ts"
   },
   "dependencies": {
+    "gifenc": "^1.0.3",
     "lucide-react": "^0.344.0",
     "mediabunny": "^1.40.1",
     "next": "15.5.31",

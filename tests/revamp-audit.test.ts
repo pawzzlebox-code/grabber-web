@@ -28,6 +28,9 @@ import {
   extractLoadedBuildChunk,
   hasNewerStandaloneBuild,
 } from '../lib/pwa-update.ts'
+import { computeGifPlan, X_GIF_MAX_FRAMES } from '../lib/gif-encoder.ts'
+import * as gifencNs from 'gifenc'
+const gifencApi = ((gifencNs as any).GIFEncoder ? gifencNs : (gifencNs as any).default) as typeof gifencNs
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -708,4 +711,57 @@ test('iOS PWA resilience: TurnstileGate recovers dead scripts/stale iframes and 
   // Never false-reload if chunk kinds don't match
   assert.equal(hasNewerStandaloneBuild(current, mainOnlyHtml), false)
   assert.equal(hasNewerStandaloneBuild(null, newerHtml), false)
+})
+
+test('X GIF real .gif pipeline: isGif detection, X-compliant computeGifPlan, looping GIF89a bytes, and image/gif Share MIME', () => {
+  // 1. Syndication parser marks animated_gif with isGif=true
+  const gifParsed = parseSyndicationTweetPayload({
+    id_str: '2128919370856624501',
+    text: 'my new favourite gif',
+    user: { screen_name: 'shinypotato____', name: 'shiny' },
+    mediaDetails: [{
+      type: 'animated_gif',
+      media_url_https: 'https://pbs.twimg.com/tweet_video_thumb/abc.jpg',
+      original_info: { width: 498, height: 498 },
+      video_info: {
+        variants: [{ content_type: 'video/mp4', bitrate: 0, url: 'https://video.twimg.com/tweet_video/abc.mp4' }],
+      },
+    }],
+  }, '2128919370856624501', 'https://x.com/shinypotato____/status/2128919370856624501')
+  assert.ok(Array.isArray(gifParsed))
+  assert.equal(gifParsed[0].isGif, true)
+  assert.equal(gifParsed[0].formats[0].label, 'GIF · 498p')
+
+  // 2. computeGifPlan preserves small GIFs at native dims and caps long GIFs under X's 350-frame limit
+  const smallPlan = computeGifPlan(320, 240, 3, 20)
+  assert.equal(smallPlan.outW, 320)
+  assert.equal(smallPlan.outH, 240)
+  assert.equal(smallPlan.targetFps, 18)
+
+  const largePlan = computeGifPlan(960, 720, 25, 30)
+  assert.ok(largePlan.outW <= 380 && largePlan.outH <= 380)
+  assert.ok(largePlan.targetFps * 25 <= X_GIF_MAX_FRAMES)
+  assert.ok(largePlan.delayMs >= 20)
+
+  // 3. gifenc produces a valid GIF89a looping byte stream with NETSCAPE2.0 extension
+  const w = 4, h = 4
+  const frame1 = new Uint8ClampedArray(w * h * 4).fill(255)
+  const frame2 = new Uint8ClampedArray(w * h * 4)
+  for (let i = 0; i < w * h * 4; i += 4) { frame2[i] = 20; frame2[i + 1] = 120; frame2[i + 2] = 240; frame2[i + 3] = 255 }
+  const gif = gifencApi.GIFEncoder()
+  const p1 = gifencApi.quantize(frame1, 256, { format: 'rgb565' })
+  gif.writeFrame(gifencApi.applyPalette(frame1, p1, 'rgb565'), w, h, { palette: p1, delay: 60, repeat: 0 })
+  const p2 = gifencApi.quantize(frame2, 256, { format: 'rgb565' })
+  gif.writeFrame(gifencApi.applyPalette(frame2, p2, 'rgb565'), w, h, { palette: p2, delay: 60 })
+  gif.finish()
+  const bytes = gif.bytes()
+  const ascii = Buffer.from(bytes).toString('latin1')
+  assert.ok(ascii.startsWith('GIF89a'), 'Must emit valid GIF89a header')
+  assert.ok(ascii.includes('NETSCAPE2.0'), 'Must embed infinite loop NETSCAPE2.0 extension')
+  assert.equal(bytes[bytes.length - 1], 0x3b, 'Must terminate with GIF trailer 0x3B')
+
+  // 4. GrabberApp preserves image/gif MIME on navigator.share and cleans up gifFileCache
+  const grabberSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf-8')
+  assert.match(grabberSrc, /const mime = cached\.type \|\| \(\/\\\.gif\$\/i\.test\(safeName\) \? 'image\/gif' : 'video\/mp4'\)/)
+  assert.match(grabberSrc, /delete gifFileCache\.current\[id\]/)
 })

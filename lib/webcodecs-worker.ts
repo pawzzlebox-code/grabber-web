@@ -5,12 +5,18 @@
 // WebGPU isn't available or the GPU pipeline fails mid-stream.
 
 import { processVideo, type ProcessOptions } from './webcodecs-processor'
+import { encodeMp4BlobToGif } from './gif-encoder'
 
-type IncomingMessage = {
-  type: 'process'
-  videoBlob: Blob
-  options: Omit<ProcessOptions, 'onProgress'>
-}
+type IncomingMessage =
+  | {
+      type: 'process'
+      videoBlob: Blob
+      options: Omit<ProcessOptions, 'onProgress'>
+    }
+  | {
+      type: 'gif'
+      videoBlob: Blob
+    }
 
 type OutgoingMessage =
   | { type: 'progress'; pct: number; stage: string }
@@ -56,7 +62,21 @@ async function runWithFallback(
 
 self.addEventListener('message', async (event: MessageEvent<IncomingMessage>) => {
   const msg = event.data
-  if (!msg || msg.type !== 'process') return
+  if (!msg) return
+
+  if (msg.type === 'gif') {
+    try {
+      const gifBlob = await encodeMp4BlobToGif(msg.videoBlob, (pct, stage) => {
+        post({ type: 'progress', pct, stage })
+      })
+      post({ type: 'done', blob: gifBlob })
+    } catch (err: any) {
+      post({ type: 'error', message: err?.message || String(err) })
+    }
+    return
+  }
+
+  if (msg.type !== 'process') return
 
   try {
     const resultBlob = await runWithFallback(msg.videoBlob, {
