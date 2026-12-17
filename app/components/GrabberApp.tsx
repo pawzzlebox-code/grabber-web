@@ -949,7 +949,7 @@ export default function GrabberApp() {
       lastCheckedAt = now
       try {
         const res = await fetch('/', {
-          cache: 'no-cache',
+          cache: 'reload',
           credentials: 'same-origin',
           headers: { Accept: 'text/html' },
         })
@@ -982,10 +982,17 @@ export default function GrabberApp() {
       if (e.persisted) void checkForUpdate(true)
     }
 
+    // Also run one startup freshness check in case iOS WebApp launched from a
+    // cached disk snapshot after a new deploy.
+    const bootTimer = setTimeout(() => {
+      void checkForUpdate(true)
+    }, 800)
+
     document.addEventListener('visibilitychange', onVisChange)
     window.addEventListener('pageshow', onPageShow)
     return () => {
       disposed = true
+      clearTimeout(bootTimer)
       document.removeEventListener('visibilitychange', onVisChange)
       window.removeEventListener('pageshow', onPageShow)
     }

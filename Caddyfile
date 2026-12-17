@@ -74,8 +74,11 @@
   header @rscPrefetch >Cache-Control "private, no-store"
   header @rscQuery >Cache-Control "private, no-store"
 
-  # Cap homepage HTML Edge TTL to 5m (+1h SWR) so Cloudflare Cache Rules never
-  # pin Next.js's default 1-year static HTML Cache-Control across deploys.
+  # Separate browser vs Cloudflare edge caching:
+  # - Browsers (especially iOS standalone PWAs) get `max-age=0, must-revalidate`
+  #   with NO `stale-while-revalidate`, so iOS WebKit never serves stale HTML on reopen.
+  # - Cloudflare edge caches `/` for 2m (+10m SWR) via Cloudflare-CDN-Cache-Control
+  #   (which Cloudflare strips before sending to clients).
   @homeHtml {
     path /
     method GET HEAD
@@ -83,7 +86,8 @@
     not header Next-Router-Prefetch *
     not query _rsc=*
   }
-  header @homeHtml >Cache-Control "public, max-age=0, s-maxage=300, stale-while-revalidate=3600"
+  header @homeHtml >Cache-Control "public, max-age=0, must-revalidate"
+  header @homeHtml >Cloudflare-CDN-Cache-Control "public, max-age=120, stale-while-revalidate=600"
 
   reverse_proxy web:3000 {
     flush_interval -1
