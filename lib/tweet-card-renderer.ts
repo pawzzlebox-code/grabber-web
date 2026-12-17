@@ -494,7 +494,14 @@ export async function renderTweetCardBackdrop(
   const ctx = canvas.getContext('2d', { alpha: false })
   if (!ctx) throw new Error('Failed to create 2D context for Tweet Card')
 
-  // Pixel-calibrated 1:1 X iOS dark-mode geometry at 1080px canvas width
+  // Uniform safe horizontal frame inset so the card has clean ~52px symmetric
+  // breathing room from both left and right screen edges on 9:16 phones while
+  // preserving 100% of the calibrated 1:1 X iOS internal proportions.
+  const safeInsetX = 28
+  const cardScale = (outW - safeInsetX * 2) / outW
+  const virtualH = Math.round(outH / cardScale)
+
+  // Pixel-calibrated 1:1 X iOS dark-mode geometry at 1080px reference width
   const padX = 24
   const padRight = 26
   const avatarSize = 126
@@ -589,7 +596,7 @@ export async function renderTweetCardBackdrop(
       const desiredVidH = Math.round(slotW / aspect)
       const minVideoFloor = Math.min(desiredVidH, 660)
       const res = layoutForTier(tier, 40, 40)
-      const availVidH = outH - tier.minVerticalPad * 2 - res.cH
+      const availVidH = virtualH - tier.minVerticalPad * 2 - res.cH
       chosenTier = tier
       mainTextLines = res.mainRes.lines
       mainShowMore = res.mShowMore
@@ -619,7 +626,7 @@ export async function renderTweetCardBackdrop(
         quoteVideoGap +
         (meta.quote ? tier.quotePad * 2 + quoteHeaderH + (quoteTransRowH > 0 ? quoteTransRowH + 18 : 0) : 0) +
         statsBarH
-      const totalTextBudget = Math.max(tier.bodyLineH * 3, outH - tier.minVerticalPad * 2 - minVideoFloor - fixedH)
+      const totalTextBudget = Math.max(tier.bodyLineH * 3, virtualH - tier.minVerticalPad * 2 - minVideoFloor - fixedH)
 
       const mainRawH = measureWrappedBlockHeight(mainTextLines, tier.bodyLineH, tier.blankLineFactor)
       const quoteRawH = measureWrappedBlockHeight(quoteLines, tier.quoteLineH, tier.blankLineFactor)
@@ -670,7 +677,7 @@ export async function renderTweetCardBackdrop(
   const blankLineFactor = chosenTier.blankLineFactor
 
   const videoSlotW = meta.videoInQuote && meta.quote ? contentW - quotePad * 2 : contentW
-  const maxVideoH = Math.max(360, Math.min(1160, outH - minVerticalPad * 2 - chromeH))
+  const maxVideoH = Math.max(360, Math.min(1160, virtualH - minVerticalPad * 2 - chromeH))
 
   let drawW = videoSlotW
   let drawH = Math.round(drawW / aspect)
@@ -683,12 +690,17 @@ export async function renderTweetCardBackdrop(
   drawH = Math.max(2, Math.floor(drawH / 2) * 2)
 
   const totalCardH = Math.max(avatarSize, chromeH + drawH)
-  const startY = Math.max(minVerticalPad, Math.floor((outH - totalCardH) / 2))
+  const startY = Math.max(minVerticalPad, Math.floor((virtualH - totalCardH) / 2))
   const videoRadius = 32
 
   // 1. Pure black 9:16 background (top & bottom padding)
   ctx.fillStyle = COLOR_BG
   ctx.fillRect(0, 0, outW, outH)
+
+  // Scale the calibrated 1080-unit X card uniformly inside the safe margins
+  ctx.save()
+  ctx.translate(safeInsetX, 0)
+  ctx.scale(cardScale, cardScale)
 
   // 2. Main author avatar (126x126 at x=24)
   drawAvatar(
@@ -861,36 +873,21 @@ export async function renderTweetCardBackdrop(
     let vRect: TweetCardVideoRect | undefined
     if (includeVideoInside) {
       qY += quoteVideoGap
-      const vx = qInnerX
-      vRect = { x: vx, y: qY, w: drawW, h: drawH, radius: 26 }
-      ctx.save()
-      traceRoundedRect(ctx, vx - 1, qY - 1, drawW + 2, drawH + 2, 27)
-      ctx.strokeStyle = COLOR_BORDER
-      ctx.lineWidth = 1.5
-      ctx.stroke()
-      ctx.restore()
+      vRect = { x: qInnerX, y: qY, w: drawW, h: drawH, radius: 26 }
     }
 
     return { bottomY: boxY + qBoxH, videoRect: vRect }
   }
 
   // 7. Position video slot + optional quote card (flush-left aligned like real X)
-  let videoRect: TweetCardVideoRect
+  let rawVideoRect: TweetCardVideoRect
   if (meta.videoInQuote && meta.quote) {
     const res = paintQuoteBox(flowY + videoTopGap, true)
-    videoRect = res.videoRect!
+    rawVideoRect = res.videoRect!
     flowY = res.bottomY
   } else {
-    const vx = contentX
     const vy = flowY + videoTopGap
-    videoRect = { x: vx, y: vy, w: drawW, h: drawH, radius: videoRadius }
-    // Subtle rounded border drawn 1px outside the video clip rect
-    ctx.save()
-    traceRoundedRect(ctx, vx - 1, vy - 1, drawW + 2, drawH + 2, videoRadius + 1)
-    ctx.strokeStyle = COLOR_BORDER
-    ctx.lineWidth = 1.5
-    ctx.stroke()
-    ctx.restore()
+    rawVideoRect = { x: contentX, y: vy, w: drawW, h: drawH, radius: videoRadius }
     flowY = vy + drawH
 
     if (meta.quote) {
@@ -930,6 +927,23 @@ export async function renderTweetCardBackdrop(
       }
     }
   }
+
+  // Restore to 1:1 output pixels, compute exact integer/even videoRect, and
+  // paint its subtle 1.5px rounded border in final pixel space (zero seam).
+  ctx.restore()
+  const videoRect: TweetCardVideoRect = {
+    x: Math.round(safeInsetX + rawVideoRect.x * cardScale),
+    y: Math.round(rawVideoRect.y * cardScale),
+    w: Math.max(2, Math.floor((rawVideoRect.w * cardScale) / 2) * 2),
+    h: Math.max(2, Math.floor((rawVideoRect.h * cardScale) / 2) * 2),
+    radius: Math.round(rawVideoRect.radius * cardScale),
+  }
+  ctx.save()
+  traceRoundedRect(ctx, videoRect.x - 1, videoRect.y - 1, videoRect.w + 2, videoRect.h + 2, videoRect.radius + 1)
+  ctx.strokeStyle = COLOR_BORDER
+  ctx.lineWidth = 1.5
+  ctx.stroke()
+  ctx.restore()
 
   // Release temporary ImageBitmaps promptly
   try { mainAvatar?.close() } catch {}
