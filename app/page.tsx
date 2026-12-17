@@ -13,7 +13,7 @@ export default function Home() {
       <GrabberApp />
       <nav
         aria-label="Tools"
-        className="w-full max-w-lg mx-auto px-4 pb-5 pt-1 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] uppercase tracking-wider text-[#6f7b91]"
+        className="hidden sm:flex w-full max-w-lg mx-auto px-4 pb-5 pt-1 flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] uppercase tracking-wider text-[#6f7b91]"
       >
         {SEO_PAGE_LIST.map((p) => (
           <Link

@@ -69,7 +69,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <link rel="preconnect" href="https://challenges.cloudflare.com" />
         <link rel="preconnect" href="https://video.twimg.com" crossOrigin="anonymous" />
       </head>
-      <body className="min-h-screen">
+      <body className="min-h-[100dvh]">
         {TURNSTILE_SITE_KEY && (
           <Script
             id="cf-turnstile-script"

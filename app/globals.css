@@ -48,6 +48,12 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+@media (max-width: 639px) {
+  body {
+    background: var(--shell-ground);
+  }
+}
+
 /* Pixel-console vocabulary: every control label reads as a chunky cap. */
 button {
   text-transform: uppercase;

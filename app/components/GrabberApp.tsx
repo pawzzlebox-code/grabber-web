@@ -627,54 +627,77 @@ const WORDMARK_GLYPHS: Record<string, string[]> = {
 
 // GRABBER wordmark in the console-logo style: two-tone blue pixel letters
 // with a hard dark shadow, followed by three red/yellow/green slashes.
-function PixelWordmark() {
-  const ref = useRef<HTMLCanvasElement>(null)
-  useEffect(() => {
-    const cv = ref.current
-    if (!cv) return
-    const word = 'GRABBER'
-    const s = 5, gap = 1, shadow = 1
-    const wordCols = word.length * (5 + gap) - gap
-    const slashCols = 3 * 3 + 6
-    const cols = wordCols + 2 + slashCols + shadow
-    const rows = 7 + shadow + 1
-    const dpr = 2
-    cv.width = cols * s * dpr
-    cv.height = rows * s * dpr
-    cv.style.width = `${cols * s}px`
-    cv.style.height = `${rows * s}px`
-    const ctx = cv.getContext('2d')
-    if (!ctx) return
-    ctx.scale(dpr, dpr)
+// Rendered as a pure SSR inline <svg> with fixed dimensions (295×45) so it
+// paints on byte 0 with zero JS delay and zero Cumulative Layout Shift (CLS).
+const WORDMARK_PATHS = (() => {
+  const word = 'GRABBER'
+  const gap = 1
+  const shadow = 1
+  const wordCols = word.length * (5 + gap) - gap
+  const slashCols = 3 * 3 + 6
+  const cols = wordCols + 2 + slashCols + shadow
+  const rows = 7 + shadow + 1
 
-    const drawWord = (ox: number, oy: number, fill: (row: number) => string) => {
-      let x0 = ox
-      for (const ch of word) {
-        const glyph = WORDMARK_GLYPHS[ch]
-        for (let r = 0; r < 7; r++)
-          for (let c = 0; c < 5; c++)
-            if (glyph[r][c] === '1') {
-              ctx.fillStyle = fill(r)
-              ctx.fillRect((x0 + c) * s, (oy + r) * s, s, s)
-            }
-        x0 += 5 + gap
-      }
-    }
-    const drawSlashes = (ox: number, oy: number, color?: string) => {
-      const colors = ['#d94f5c', '#e0bd4a', '#4fc455']
-      for (let i = 0; i < 3; i++) {
-        ctx.fillStyle = color ?? colors[i]
-        for (let r = 0; r < 7; r++) {
-          ctx.fillRect((ox + i * 3 + (6 - r)) * s, (oy + r) * s, 2 * s, s)
+  const rect = (x: number, y: number, w = 1, h = 1) => `M${x} ${y}h${w}v${h}h-${w}z`
+  const shadowParts: string[] = []
+  const topBlueParts: string[] = []
+  const botBlueParts: string[] = []
+  const slashParts: [string[], string[], string[]] = [[], [], []]
+
+  let x0 = 0
+  for (const ch of word) {
+    const glyph = WORDMARK_GLYPHS[ch]
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 5; c++) {
+        if (glyph[r][c] === '1') {
+          shadowParts.push(rect(x0 + c + shadow, r + shadow))
+          ;(r < 4 ? topBlueParts : botBlueParts).push(rect(x0 + c, r))
         }
       }
     }
-    drawWord(shadow, shadow, () => '#22262e')
-    drawSlashes(wordCols + 2 + shadow, shadow, '#22262e')
-    drawWord(0, 0, (r) => (r < 4 ? '#7fc4f2' : '#4c8fd9'))
-    drawSlashes(wordCols + 2, 0)
-  }, [])
-  return <canvas ref={ref} className="mx-auto" style={{ imageRendering: 'pixelated' }} role="img" aria-label="Grabber" />
+    x0 += 5 + gap
+  }
+
+  const slashOrigin = wordCols + 2
+  for (let i = 0; i < 3; i++) {
+    for (let r = 0; r < 7; r++) {
+      const sx = slashOrigin + i * 3 + (6 - r)
+      shadowParts.push(rect(sx + shadow, r + shadow, 2, 1))
+      slashParts[i].push(rect(sx, r, 2, 1))
+    }
+  }
+
+  return {
+    cols,
+    rows,
+    width: cols * 5,
+    height: rows * 5,
+    shadow: shadowParts.join(''),
+    topBlue: topBlueParts.join(''),
+    botBlue: botBlueParts.join(''),
+    slashes: [slashParts[0].join(''), slashParts[1].join(''), slashParts[2].join('')] as const,
+  }
+})()
+
+function PixelWordmark() {
+  return (
+    <svg
+      width={WORDMARK_PATHS.width}
+      height={WORDMARK_PATHS.height}
+      viewBox={`0 0 ${WORDMARK_PATHS.cols} ${WORDMARK_PATHS.rows}`}
+      shapeRendering="crispEdges"
+      className="mx-auto block max-w-full h-auto"
+      role="img"
+      aria-label="Grabber"
+    >
+      <path d={WORDMARK_PATHS.shadow} fill="#22262e" />
+      <path d={WORDMARK_PATHS.topBlue} fill="#7fc4f2" />
+      <path d={WORDMARK_PATHS.botBlue} fill="#4c8fd9" />
+      <path d={WORDMARK_PATHS.slashes[0]} fill="#d94f5c" />
+      <path d={WORDMARK_PATHS.slashes[1]} fill="#e0bd4a" />
+      <path d={WORDMARK_PATHS.slashes[2]} fill="#4fc455" />
+    </svg>
+  )
 }
 
 export default function GrabberApp() {
@@ -2320,7 +2343,7 @@ export default function GrabberApp() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col items-center sm:px-4 sm:py-6">
+    <div className="min-h-[100dvh] flex flex-col items-center sm:px-4 sm:py-6">
       {/* App shell — the whole app lives in a molded slate box centered on
           the black page (full-bleed on phones, boxed from sm: up). */}
       <div className="app-shell w-full max-w-lg flex-1 flex flex-col overflow-hidden">
@@ -3117,7 +3140,10 @@ export default function GrabberApp() {
       </main>
 
       {/* Clean minimal footer */}
-      <footer className="w-full px-3 pb-3 pt-1">
+      <footer
+        className="w-full px-3 pt-1"
+        style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }}
+      >
         <div className="toolbar flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[10px] text-text-muted">
           <button
             onClick={() => setShowShortcutModal(true)}
