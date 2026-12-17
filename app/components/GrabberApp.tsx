@@ -50,6 +50,9 @@ interface VideoInfo {
 
 interface DownloadJob {
   id: string
+  // Stable React key so swapping an optimistic `pending-*` id to the real
+  // server UUID never unmounts or flashes the card.
+  clientKey?: string
   title: string
   thumbnail: string
   status: 'downloading' | 'converting' | 'subtitling' | 'done' | 'error'
@@ -767,7 +770,7 @@ export default function GrabberApp() {
   // share() invalidates the activation token. So every file is pulled into
   // memory first (pumpPhotoJob), and `ready` flips true once Save can fire
   // share without any async work.
-  type PhotoJob = PhotoCardJob & { startedAt: number }
+  type PhotoJob = PhotoCardJob & { startedAt: number; clientKey?: string }
   const [photoJobs, setPhotoJobs] = useState<PhotoJob[]>([])
   // Per job, per file index: where the phone is with that item.
   const [photoItems, setPhotoItems] = useState<Record<string, Record<number, PhotoItem>>>({})
@@ -1225,17 +1228,34 @@ export default function GrabberApp() {
     delete photoUrls.current[id]
     delete photoCache.current[id]
     delete photoServer.current[id]
-    fetch(`/api/photos/${id}`, { method: 'DELETE', cache: 'no-store' }).catch(() => {})
+    if (!id.startsWith('pending-')) {
+      fetch(`/api/photos/${id}`, { method: 'DELETE', cache: 'no-store' }).catch(() => {})
+    }
     setPhotoJobs(prev => prev.filter(j => j.id !== id))
     setPhotoItems(prev => { const n = { ...prev }; delete n[id]; return n })
     setPhotoUnticked(prev => { const n = { ...prev }; delete n[id]; return n })
   }
 
-  // Start a gallery-dl job on the server.
+  // Start a gallery-dl job on the server (with instant optimistic card so there
+  // is zero blank gap while POST /api/photos is in flight).
   const startPhotoJob = useCallback(async (rawUrl: string) => {
     const u = rawUrl.trim()
     if (!u) return
     setError('')
+    const tempId = `pending-photo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const ac = new AbortController()
+    const startedAt = Date.now()
+    const optimisticJob: PhotoJob = {
+      id: tempId,
+      clientKey: tempId,
+      url: u,
+      status: 'downloading',
+      files: [],
+      startedAt,
+    }
+    photoAbort.current[tempId] = { ac }
+    setPhotoJobs(prev => [optimisticJob, ...prev])
+
     try {
       let turnstileToken = await ensureTurnstileSession()
       let res: Response
@@ -1244,6 +1264,7 @@ export default function GrabberApp() {
           method: 'POST',
           headers: requestHeaders(true, turnstileToken),
           credentials: 'same-origin',
+          signal: ac.signal,
           body: JSON.stringify({ url: u }),
         })
       } catch (e) {
@@ -1259,6 +1280,7 @@ export default function GrabberApp() {
             method: 'POST',
             headers: requestHeaders(true, turnstileToken),
             credentials: 'same-origin',
+            signal: ac.signal,
             body: JSON.stringify({ url: u }),
           })
         } catch (e) {
@@ -1269,10 +1291,16 @@ export default function GrabberApp() {
       }
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start photo download')
-      const newJob: PhotoJob = { id: data.id, url: u, status: 'downloading', files: [], startedAt: Date.now() }
+
+      delete photoAbort.current[tempId]
+      if (ac.signal.aborted) {
+        fetch(`/api/photos/${data.id}`, { method: 'DELETE', cache: 'no-store' }).catch(() => {})
+        return
+      }
+
       recordRecent(u)
       photoServer.current[data.id] = { status: 'downloading', files: [] }
-      setPhotoJobs(prev => [newJob, ...prev])
+      setPhotoJobs(prev => prev.map(j => j.id === tempId ? { ...j, id: data.id } : j))
 
       // Poll every 1s until the server is done.
       const poll = async () => {
@@ -1299,6 +1327,9 @@ export default function GrabberApp() {
       await poll()
       pumpPhotoJob(data.id, u)
     } catch (err: any) {
+      delete photoAbort.current[tempId]
+      setPhotoJobs(prev => prev.filter(j => j.id !== tempId))
+      if (ac.signal.aborted || err?.name === 'AbortError') return
       setError(err.message || 'Failed to start photo download')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1413,6 +1444,29 @@ export default function GrabberApp() {
     // `/api/file/:id` directly to disk so server progress runs 0% -> 100% + ETA.
     const xferShare = !settings.verticalPad && canMobileShareFiles() ? 0.85 : 0
 
+    // Mount an optimistic download card immediately BEFORE POST /api/download
+    // returns so the UI transitions straight from Tuning -> Starting with zero
+    // blank gap or layout shift.
+    const tempId = `pending-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const startAc = new AbortController()
+    const isGif = Boolean(video.isGif || formatLabel.startsWith('GIF'))
+    const optimisticJob: DownloadJob = {
+      id: tempId,
+      clientKey: tempId,
+      title: video.title,
+      thumbnail: video.thumbnail,
+      status: 'downloading',
+      percent: 0, speed: '', eta: '', totalSize: '',
+      url: video.url,
+      formatLabel,
+      xferShare,
+      startedAt: Date.now(),
+      tweetCard: video.tweetCard,
+      ...(isGif ? { isGif: true } : {}),
+    }
+    cancelHandles.current[tempId] = { stop: () => {}, abort: startAc }
+    setDownloads(prev => [optimisticJob, ...prev])
+
     try {
       const dlBody = JSON.stringify({
         url: video.url,
@@ -1432,6 +1486,7 @@ export default function GrabberApp() {
           method: 'POST',
           headers: requestHeaders(true, turnstileToken),
           credentials: 'same-origin',
+          signal: startAc.signal,
           body: dlBody,
         })
       } catch (e) {
@@ -1447,6 +1502,7 @@ export default function GrabberApp() {
             method: 'POST',
             headers: requestHeaders(true, turnstileToken),
             credentials: 'same-origin',
+            signal: startAc.signal,
             body: dlBody,
           })
         } catch (e) {
@@ -1458,22 +1514,14 @@ export default function GrabberApp() {
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to start download')
 
-      const isGif = Boolean(video.isGif || formatLabel.startsWith('GIF'))
-      const job: DownloadJob = {
-        id: data.id,
-        title: video.title,
-        thumbnail: video.thumbnail,
-        status: 'downloading',
-        percent: 0, speed: '', eta: '', totalSize: '',
-        url: video.url,
-        formatLabel,
-        xferShare,
-        startedAt: Date.now(),
-        tweetCard: video.tweetCard,
-        ...(isGif ? { isGif: true } : {}),
+      delete cancelHandles.current[tempId]
+      if (startAc.signal.aborted) {
+        fetch(`/api/cancel/${data.id}`, { method: 'POST', cache: 'no-store' }).catch(() => {})
+        return
       }
 
-      setDownloads(prev => [job, ...prev])
+      // Swap tempId -> real server job id in place (same clientKey = zero remount).
+      setDownloads(prev => prev.map(d => d.id === tempId ? { ...d, id: data.id } : d))
 
       let stopped = false
       let donePrefetched = false
@@ -1559,8 +1607,11 @@ export default function GrabberApp() {
       }, 500)
       poll()
     } catch (err: any) {
-      setError(err.message || 'Failed to start download')
+      delete cancelHandles.current[tempId]
+      setDownloads(prev => prev.filter(d => d.id !== tempId))
       unqueue()
+      if (startAc.signal.aborted || err?.name === 'AbortError') return
+      setError(err.message || 'Failed to start download')
     }
   }
 
@@ -2210,7 +2261,7 @@ export default function GrabberApp() {
       try { h?.stop() } catch {}
       try { h?.abort?.abort() } catch {}
       try { h?.worker?.cancel() } catch {}
-      if (!id.startsWith('direct-')) {
+      if (!id.startsWith('direct-') && !id.startsWith('pending-')) {
         fetch(`/api/cancel/${id}`, { method: 'POST', cache: 'no-store' }).catch(() => {})
       }
     }
@@ -2280,7 +2331,7 @@ export default function GrabberApp() {
       delete cancelHandles.current[id]
     }
 
-    if (!id.startsWith('direct-')) {
+    if (!id.startsWith('direct-') && !id.startsWith('pending-')) {
       try {
         await fetch(`/api/cancel/${id}`, { method: 'POST', cache: 'no-store' })
       } catch {}
@@ -2646,26 +2697,8 @@ export default function GrabberApp() {
           </div>
         )}
 
-        {/* Skeleton while fetching — a ghost of the result card so the wait
-            reads as progress instead of a frozen page. */}
-        {loading && videos.length === 0 && (
-          <div className="panel overflow-hidden animate-fade-in" aria-hidden>
-            <ScanBanner mode="tuning" pct={0} chip="Tuning…" className="h-44 aspect-auto border-0" />
-            <div className="p-4 space-y-3">
-              <div className="h-3.5 w-2/5 bg-surface-2 rounded animate-pulse" />
-              <div className="h-4 w-4/5 bg-surface-2 rounded animate-pulse" />
-              <div className="flex gap-2">
-                <div className="h-8 w-28 bg-surface-2 rounded-md animate-pulse" />
-                <div className="h-8 w-24 bg-surface-2 rounded-md animate-pulse" />
-                <div className="h-8 w-24 bg-surface-2 rounded-md animate-pulse" />
-              </div>
-              <div className="h-10 w-full bg-surface-2 rounded-md animate-pulse" />
-            </div>
-          </div>
-        )}
-
-        {/* Video Info Cards — stacked for multi-video */}
-        {videos.some(v => !queuedVideoIds.has(v.id)) && (
+        {/* Video Info Cards — shown when Auto Best Quality is OFF so user can pick resolution */}
+        {!settings.autoBest && videos.some(v => !queuedVideoIds.has(v.id)) && (
           <div className="space-y-3">
             {videos.length > 1 && (
               <p className="pixel-head text-xs font-bold uppercase tracking-[0.18em]">{videos.length} videos found</p>
@@ -2774,8 +2807,15 @@ export default function GrabberApp() {
           </div>
         )}
 
-        {/* Downloads — video jobs and photo/carousel jobs in one list, newest first. */}
-        {feed.length > 0 && (
+        {/* Downloads — video jobs, photo/carousel jobs, and the 1:1 Tuning card
+            share the exact same slot and geometry so Tuning -> Starting -> 15% ->
+            Ready never disappears or shifts a single pixel. */}
+        {(() => {
+          const showTuningCard =
+            (loading && videos.length === 0) ||
+            (settings.autoBest && videos.length > 0 && videos.some(v => !queuedVideoIds.has(v.id)))
+          if (!showTuningCard && feed.length === 0) return null
+          return (
           <div className="pt-2 space-y-3">
             <div className="flex items-center justify-between px-0.5">
               <h3 className="pixel-head text-xs font-bold uppercase tracking-[0.24em]">Downloads</h3>
@@ -2790,12 +2830,26 @@ export default function GrabberApp() {
                 </button>
               )}
             </div>
+            {showTuningCard && (
+              <div className="panel p-3" aria-hidden>
+                <ScanBanner mode="tuning" pct={0} chip="Tuning…" />
+                <div className="mt-2.5 px-0.5">
+                  <div className="flex items-center justify-between gap-2 h-7">
+                    <div className="h-3.5 w-3/5 bg-surface-2/80 animate-pulse" />
+                  </div>
+                  <div className="h-3 w-16 bg-surface-2/60 mt-0.5 animate-pulse" />
+                  <div className="mt-1.5 text-xs text-text-muted font-mono">
+                    <span className="text-text-secondary">Fetching link…</span>
+                  </div>
+                </div>
+              </div>
+            )}
             {feed.map((entry) => {
               if (entry.kind === 'photo') {
                 const job = entry.job
                 return (
                   <PhotoCard
-                    key={job.id}
+                    key={job.clientKey || job.id}
                     job={job}
                     items={photoItems[job.id] || {}}
                     unticked={photoUnticked[job.id] || []}
@@ -2844,8 +2898,8 @@ export default function GrabberApp() {
                 : { mode: 'ready', pct: 100, chip: dl.tweetCardActive ? 'Card Ready' : dl.gifActive ? 'GIF Ready' : 'Ready' }
               return (
               <div
-                key={dl.id}
-                className="panel p-3 animate-fade-in"
+                key={dl.clientKey || dl.id}
+                className="panel p-3"
               >
                 <ScanBanner thumbnail={dl.thumbnail} mode={scan.mode} pct={scan.pct} chip={scan.chip} />
                 <div className="mt-2.5 px-0.5">
@@ -3097,7 +3151,8 @@ export default function GrabberApp() {
               </div>
             )})}
           </div>
-        )}
+          )
+        })()}
 
         {/* Clean idle area: only local recent links once the user has history */}
         {videos.length === 0 && !loading && feed.length === 0 && recentLinks.length > 0 && (
@@ -3149,7 +3204,7 @@ export default function GrabberApp() {
             onClick={() => setShowShortcutModal(true)}
             className="text-text-secondary hover:text-accent transition-colors inline-flex items-center gap-1 font-semibold uppercase tracking-wider"
           >
-            <Smartphone size={11} /> iPhone Shortcut
+            <Smartphone size={11} /> Install App
           </button>
           <div className="flex items-center gap-3 font-semibold uppercase tracking-wider">
             <button
@@ -3266,13 +3321,13 @@ export default function GrabberApp() {
         </div>
       )}
 
-      {/* iPhone / Home Screen + Share Sheet Shortcut modal */}
+      {/* Clean 2-line Add to Home Screen sheet */}
       {showShortcutModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm animate-backdrop-in" onClick={() => setShowShortcutModal(false)} />
-          <div className="relative w-full max-w-sm panel p-4 space-y-3 animate-fade-in">
+          <div className="relative w-full max-w-sm panel p-4 space-y-3.5 animate-fade-in">
             <div className="flex items-center justify-between">
-              <p className="pixel-head text-xs font-bold uppercase tracking-[0.2em]">iPhone Quick Setup</p>
+              <p className="pixel-head text-xs font-bold uppercase tracking-[0.2em]">Install App</p>
               <button
                 onClick={() => setShowShortcutModal(false)}
                 className="h-7 w-7 grid place-items-center raised text-text-primary"
@@ -3281,20 +3336,13 @@ export default function GrabberApp() {
                 <X size={13} />
               </button>
             </div>
-            <div className="space-y-2.5 text-xs text-text-primary">
-              <div className="inset-field p-2.5 space-y-1 text-[#dfe5f0]">
-                <p className="font-bold text-white uppercase tracking-wider text-[10px]">1. Use like an App</p>
-                <p>In Safari, tap <strong>Share</strong> → <strong>Add to Home Screen</strong>.</p>
-              </div>
-              <div className="inset-field p-2.5 space-y-1.5 text-[#dfe5f0]">
-                <p className="font-bold text-white uppercase tracking-wider text-[10px]">2. 1-Tap Share Sheet Shortcut</p>
-                <p>Open Apple <strong>Shortcuts</strong> → <strong>+</strong> → enable <strong>Show in Share Sheet</strong> (URLs):</p>
-                <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-[#b9c5db]">
-                  <li>Add <strong>URL Encode</strong> (Input: Shortcut Input)</li>
-                  <li>Add <strong>Open URLs</strong> → <code className="text-white">https://downloadanyvideo.click/?url=</code> + <em>URL Encoded Text</em></li>
-                </ol>
-                <p className="text-[11px] text-[#9eb2d4]">Then tap Share → Grabber on any X, IG, or YouTube post to auto-fetch.</p>
-              </div>
+            <div className="settings-group p-3 space-y-2 text-xs text-text-primary leading-relaxed">
+              <p>
+                <span className="font-bold">1.</span> In Safari, tap the <span className="font-bold">Share</span> button.
+              </p>
+              <p>
+                <span className="font-bold">2.</span> Tap <span className="font-bold">Add to Home Screen</span> for 1-tap access.
+              </p>
             </div>
             <button
               onClick={() => setShowShortcutModal(false)}
