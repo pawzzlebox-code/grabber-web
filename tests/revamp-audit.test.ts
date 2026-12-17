@@ -29,6 +29,11 @@ import {
   hasNewerStandaloneBuild,
 } from '../lib/pwa-update.ts'
 import { computeGifPlan, X_GIF_MAX_FRAMES } from '../lib/gif-encoder.ts'
+import {
+  extractInstagramShortcode,
+  isTrustedInstagramCdnUrl,
+  parseInstagramEmbedHtml,
+} from '../lib/instagram-fast.ts'
 import * as gifencNs from 'gifenc'
 const gifencApi = ((gifencNs as any).GIFEncoder ? gifencNs : (gifencNs as any).default) as typeof gifencNs
 
@@ -764,4 +769,77 @@ test('X GIF real .gif pipeline: isGif detection, X-compliant computeGifPlan, loo
   const grabberSrc = fs.readFileSync(path.join(WEB_ROOT, 'app/components/GrabberApp.tsx'), 'utf-8')
   assert.match(grabberSrc, /const mime = cached\.type \|\| \(\/\\\.gif\$\/i\.test\(safeName\) \? 'image\/gif' : 'video\/mp4'\)/)
   assert.match(grabberSrc, /delete gifFileCache\.current\[id\]/)
+})
+
+test('Instagram embed fast-path: strict shortcode/CDN allowlist and GraphSidecar carousel + fallback parsing', () => {
+  assert.deepEqual(
+    extractInstagramShortcode('https://www.instagram.com/p/DhDVLKrlSYW/?img_index=7'),
+    { shortcode: 'DhDVLKrlSYW', kind: 'p' },
+  )
+  assert.deepEqual(
+    extractInstagramShortcode('https://m.instagram.com/some_user/p/AbC123_-9/'),
+    { shortcode: 'AbC123_-9', kind: 'p' },
+  )
+  assert.equal(extractInstagramShortcode('https://evil.instagram.com/p/DhDVLKrlSYW/'), null)
+  assert.equal(extractInstagramShortcode('https://user@instagram.com/p/DhDVLKrlSYW/'), null)
+  assert.equal(extractInstagramShortcode('https://www.instagram.com/p/../../etc/passwd'), null)
+
+  assert.equal(isTrustedInstagramCdnUrl('https://scontent-fra3-1.cdninstagram.com/v/t51/img.jpg'), true)
+  assert.equal(isTrustedInstagramCdnUrl('https://instagram.ffra1-1.fna.fbcdn.net/v/vid.mp4'), true)
+  assert.equal(isTrustedInstagramCdnUrl('http://scontent.cdninstagram.com/v/img.jpg'), false)
+  assert.equal(isTrustedInstagramCdnUrl('https://scontent.cdninstagram.com:8443/v/img.jpg'), false)
+  assert.equal(isTrustedInstagramCdnUrl('https://169.254.169.254/latest/meta-data'), false)
+  assert.equal(isTrustedInstagramCdnUrl('https://cdninstagram.com.evil.test/x.jpg'), false)
+
+  const ctxObj = {
+    gql_data: {
+      shortcode_media: {
+        shortcode: 'DhDVLKrlSYW',
+        owner: { username: 'consandcons._' },
+        edge_media_to_caption: { edges: [{ node: { text: 'Test carousel' } }] },
+        edge_sidecar_to_children: {
+          edges: [
+            {
+              node: {
+                is_video: false,
+                display_url: 'https://scontent-fra3-1.cdninstagram.com/low.jpg',
+                display_resources: [
+                  { config_width: 640, src: 'https://scontent-fra3-1.cdninstagram.com/640.jpg' },
+                  { config_width: 1080, src: 'https://scontent-fra3-1.cdninstagram.com/1080.jpg' },
+                ],
+              },
+            },
+            {
+              node: {
+                is_video: true,
+                video_url: 'https://scontent-fra3-1.cdninstagram.com/clip.mp4',
+                display_url: 'https://scontent-fra3-1.cdninstagram.com/poster.jpg',
+              },
+            },
+            {
+              node: {
+                is_video: false,
+                display_url: 'https://evil.example.com/ssrf.jpg',
+              },
+            },
+          ],
+        },
+      },
+    },
+  }
+  const embedHtml = `<script>var x = {"contextJSON":${JSON.stringify(JSON.stringify(ctxObj))}};</script>`
+  const parsed = parseInstagramEmbedHtml(embedHtml, 'DhDVLKrlSYW')
+  assert.ok(parsed)
+  assert.equal(parsed.author, '@consandcons._')
+  assert.equal(parsed.items.length, 2, 'Untrusted SSRF CDN URL must be rejected')
+  assert.equal(parsed.items[0].kind, 'photo')
+  assert.equal(parsed.items[0].url, 'https://scontent-fra3-1.cdninstagram.com/1080.jpg')
+  assert.equal(parsed.items[1].kind, 'video')
+  assert.equal(parsed.items[1].url, 'https://scontent-fra3-1.cdninstagram.com/clip.mp4')
+
+  const fallbackHtml = '<span class="UsernameText">demo_user</span><img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/single.jpg?a=1&amp;b=2" />'
+  const fb = parseInstagramEmbedHtml(fallbackHtml, 'XYZ12345')
+  assert.ok(fb)
+  assert.equal(fb.author, '@demo_user')
+  assert.equal(fb.items[0].url, 'https://scontent.cdninstagram.com/single.jpg?a=1&b=2')
 })

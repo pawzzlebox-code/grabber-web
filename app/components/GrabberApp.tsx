@@ -216,7 +216,7 @@ function formatEta(seconds: number): string {
 
 // instagram.com/p/<code>, also the instagram.com/<user>/p/<code> form.
 function isInstagramPostUrl(url: string): boolean {
-  return /^https?:\/\/(?:www\.)?instagram\.com\/(?:[^/?#]+\/)?p\/[\w-]+/i.test(url)
+  return /^https?:\/\/(?:www\.|m\.)?instagram\.com\/(?:[^/?#]+\/)?p\/[\w-]+/i.test(url)
 }
 
 // A link straight to an image file. yt-dlp's generic extractor "succeeds" on

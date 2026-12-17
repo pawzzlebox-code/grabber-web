@@ -6,9 +6,15 @@ import { spawn, ChildProcess } from 'child_process'
 import path from 'path'
 import fs from 'fs'
 import os from 'os'
-import { isContainedRegularFile, isUuidV4, sanitizePublicError } from './security'
+import { isContainedRegularFile, isUuidV4, sanitizePublicError, validatePublicUrl } from './security'
 import { ipConcurrency } from './rate-limit'
 import { analytics } from './analytics'
+import {
+  extractInstagramShortcode,
+  fetchInstagramEmbedPost,
+  isTrustedInstagramCdnUrl,
+  type ParsedInstagramMediaItem,
+} from './instagram-fast'
 
 export class PhotoQueueFullError extends Error {
   readonly statusCode = 503
@@ -39,6 +45,7 @@ export interface PhotoJob {
   finishedAt?: number
   cancelled?: boolean
   proc?: ChildProcess
+  abort?: AbortController
   timeoutTimer?: ReturnType<typeof setTimeout>
   deleteTimer?: ReturnType<typeof setTimeout>
   servedIndexes?: Set<number>
@@ -291,6 +298,94 @@ function prepareFile(job: PhotoJob, file: PhotoFile) {
   }).catch(() => {})
 }
 
+const SAFE_MIME_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'video/mp4': '.mp4',
+}
+
+async function downloadInstagramCdnItem(
+  item: ParsedInstagramMediaItem,
+  jobDir: string,
+  baseName: string,
+  signal: AbortSignal,
+): Promise<PhotoFile | null> {
+  if (!isTrustedInstagramCdnUrl(item.url)) return null
+  const checked = await validatePublicUrl(item.url)
+  if (!checked.ok) return null
+
+  const maxBytes = MAX_PHOTO_FILE_MB * 1024 * 1024
+  const res = await fetch(checked.url, {
+    method: 'GET',
+    redirect: 'manual',
+    signal,
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+    },
+  })
+  if (!res.ok) return null
+
+  const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+  const ext = SAFE_MIME_EXT[ct]
+  if (!ext || !ALLOWED_PHOTO_JOB_EXTS.has(ext)) {
+    try { await res.body?.cancel() } catch {}
+    return null
+  }
+
+  const clHeader = res.headers.get('content-length')
+  if (clHeader) {
+    const cl = parseInt(clHeader, 10)
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      try { await res.body?.cancel() } catch {}
+      return null
+    }
+  }
+
+  const destPath = path.join(jobDir, `${baseName}${ext}`)
+  const chunks: Buffer[] = []
+  let total = 0
+  if (res.body) {
+    const reader = res.body.getReader()
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > maxBytes) {
+          try { await reader.cancel() } catch {}
+          return null
+        }
+        chunks.push(Buffer.from(value))
+      }
+    } finally {
+      reader.releaseLock()
+    }
+  } else {
+    const ab = await res.arrayBuffer()
+    if (ab.byteLength > maxBytes) return null
+    total = ab.byteLength
+    chunks.push(Buffer.from(ab))
+  }
+
+  if (total < 128) return null
+  fs.writeFileSync(destPath, Buffer.concat(chunks, total))
+  if (!isContainedRegularFile(destPath, jobDir)) {
+    try { fs.unlinkSync(destPath) } catch {}
+    return null
+  }
+  const realPath = fs.realpathSync(destPath)
+  return {
+    name: path.basename(realPath),
+    size: total,
+    fullPath: realPath,
+    kind: VIDEO_EXT.has(ext) ? 'video' : 'photo',
+  }
+}
+
 /** Build bounded, injection-safe gallery-dl CLI arguments (BUG-06 & SEC-02). */
 export function buildGalleryDlArgs(jobDir: string, url: string): string[] {
   return [
@@ -342,16 +437,6 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
       return
     }
 
-    const args = buildGalleryDlArgs(jobDir, url)
-    console.log('[photos] Spawning gallery-dl for job', id)
-
-    const proc = spawn('gallery-dl', args, {
-      env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
-    })
-    job.proc = proc
-
-    let stderr = ''
-    let timedOut = false
     let slotReleased = false
     const releaseSlot = () => {
       if (slotReleased) return
@@ -362,91 +447,199 @@ export function startPhotoJob(id: string, url: string): PhotoJob {
       drainPhotoQueue()
     }
 
-    job.timeoutTimer = setTimeout(() => {
-      timedOut = true
-      try { proc.kill('SIGKILL') } catch {}
-    }, PHOTO_TIMEOUT_MS)
-    job.timeoutTimer.unref?.()
-
-    proc.stdout?.on('data', (data: Buffer) => {
-      if (job.cancelled) return
-      const chunk = data.toString()
-      for (const raw of chunk.split(/\r?\n/)) {
-        const line = raw.trim()
-        if (!line) continue
-        const candidate = line.startsWith('#') ? line.replace(/^#\s*/, '') : line
-        if (candidate.startsWith('[')) continue
-        if (/^([A-Za-z]:[\\/]|\/)/.test(candidate)) {
-          if (job.files.length >= MAX_PHOTO_ITEMS) continue
-          const ext = path.extname(candidate).toLowerCase()
-          if (DISALLOWED_SIDECAR_EXT.has(ext)) continue
-          if (!isContainedRegularFile(candidate, jobDir)) continue
-          if (!ALLOWED_PHOTO_JOB_EXTS.has(ext)) {
-            // Never retain or serve active/executable files (.svg, .html, .exe, .xml, etc.)
-            try { fs.unlinkSync(candidate) } catch {}
-            continue
-          }
-          let size = 0
-          try { size = fs.statSync(candidate).size } catch {}
-          const realPath = fs.realpathSync(candidate)
-          const file: PhotoFile = {
-            name: path.basename(realPath),
-            size,
-            fullPath: realPath,
-            kind: VIDEO_EXT.has(ext) ? 'video' : 'photo',
-          }
-          job.files.push(file)
-          prepareFile(job, file)
-        }
+    const spawnGalleryDl = () => {
+      if (job.cancelled) {
+        releaseSlot()
+        return
       }
-    })
 
-    proc.stderr?.on('data', (data: Buffer) => {
-      stderr += data.toString()
-    })
+      const args = buildGalleryDlArgs(jobDir, url)
+      console.log('[photos] Spawning gallery-dl for job', id)
 
-    proc.on('error', (err) => {
-      console.error('[photos] spawn error:', err.message)
-      job.proc = undefined
-      releaseSlot()
-      if (job.cancelled) return
-      job.status = 'error'
-      job.finishedAt = Date.now()
-      job.error = (err as any).code === 'ENOENT'
-        ? 'Photo extractor is not available on this server.'
-        : sanitizePublicError(err)
-    })
+      const proc = spawn('gallery-dl', args, {
+        env: { ...process.env, PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' },
+      })
+      job.proc = proc
 
-    proc.on('close', (code) => {
-      job.proc = undefined
-      releaseSlot()
-      if (job.cancelled) return
-      const finish = () => {
+      let stderr = ''
+      let timedOut = false
+
+      job.timeoutTimer = setTimeout(() => {
+        timedOut = true
+        try { proc.kill('SIGKILL') } catch {}
+      }, PHOTO_TIMEOUT_MS)
+      job.timeoutTimer.unref?.()
+
+      proc.stdout?.on('data', (data: Buffer) => {
         if (job.cancelled) return
-        for (const f of job.files) readMetadata(job, f)
-        job.finishedAt = Date.now()
-        if (timedOut && job.files.length === 0) {
-          job.status = 'error'
-          job.error = 'Timed out fetching media. Try a single post link instead of a full profile.'
-          analytics.recordEvent('error', { url, stage: 'photo', errorReason: job.error, ms: job.finishedAt - job.createdAt })
-        } else if ((code === 0 || timedOut) && job.files.length > 0) {
-          job.status = 'done'
-          analytics.recordEvent('photo', { url, stage: 'photo', detail: `${job.files.length} item(s)`, ms: job.finishedAt - job.createdAt })
-          console.log(`[photos] job ${id} done — ${job.files.length} files`)
-        } else if (code === 0 && job.files.length === 0) {
-          job.status = 'error'
-          job.error = 'No downloadable media found — post may be private or unsupported.'
-          analytics.recordEvent('error', { url, stage: 'photo', errorReason: job.error, ms: job.finishedAt - job.createdAt })
-        } else {
-          job.status = 'error'
-          const errLine = stderr.split('\n').filter(l => l.toLowerCase().includes('error')).pop()
-            || stderr.trim().split('\n').pop() || ''
-          job.error = sanitizePublicError(errLine.trim() || `Photo download failed (code ${code})`)
-          analytics.recordEvent('error', { url, stage: 'photo', errorReason: job.error, ms: job.finishedAt - job.createdAt })
+        const chunk = data.toString()
+        for (const raw of chunk.split(/\r?\n/)) {
+          const line = raw.trim()
+          if (!line) continue
+          const candidate = line.startsWith('#') ? line.replace(/^#\s*/, '') : line
+          if (candidate.startsWith('[')) continue
+          if (/^([A-Za-z]:[\\/]|\/)/.test(candidate)) {
+            if (job.files.length >= MAX_PHOTO_ITEMS) continue
+            const ext = path.extname(candidate).toLowerCase()
+            if (DISALLOWED_SIDECAR_EXT.has(ext)) continue
+            if (!isContainedRegularFile(candidate, jobDir)) continue
+            if (!ALLOWED_PHOTO_JOB_EXTS.has(ext)) {
+              // Never retain or serve active/executable files (.svg, .html, .exe, .xml, etc.)
+              try { fs.unlinkSync(candidate) } catch {}
+              continue
+            }
+            let size = 0
+            try { size = fs.statSync(candidate).size } catch {}
+            const realPath = fs.realpathSync(candidate)
+            const file: PhotoFile = {
+              name: path.basename(realPath),
+              size,
+              fullPath: realPath,
+              kind: VIDEO_EXT.has(ext) ? 'video' : 'photo',
+            }
+            job.files.push(file)
+            prepareFile(job, file)
+          }
         }
-      }
-      ;(job.prep || Promise.resolve()).then(finish, finish)
-    })
+      })
+
+      proc.stderr?.on('data', (data: Buffer) => {
+        stderr += data.toString()
+      })
+
+      proc.on('error', (err) => {
+        console.error('[photos] spawn error:', err.message)
+        job.proc = undefined
+        releaseSlot()
+        if (job.cancelled) return
+        job.status = 'error'
+        job.finishedAt = Date.now()
+        job.error = (err as any).code === 'ENOENT'
+          ? 'Photo extractor is not available on this server.'
+          : sanitizePublicError(err)
+      })
+
+      proc.on('close', (code) => {
+        job.proc = undefined
+        releaseSlot()
+        if (job.cancelled) return
+        const finish = () => {
+          if (job.cancelled) return
+          for (const f of job.files) readMetadata(job, f)
+          job.finishedAt = Date.now()
+          if (timedOut && job.files.length === 0) {
+            job.status = 'error'
+            job.error = 'Timed out fetching media. Try a single post link instead of a full profile.'
+            analytics.recordEvent('error', { url, stage: 'photo', errorReason: job.error, ms: job.finishedAt - job.createdAt })
+          } else if ((code === 0 || timedOut) && job.files.length > 0) {
+            job.status = 'done'
+            analytics.recordEvent('photo', { url, stage: 'photo', detail: `${job.files.length} item(s)`, ms: job.finishedAt - job.createdAt })
+            console.log(`[photos] job ${id} done — ${job.files.length} files`)
+          } else if (code === 0 && job.files.length === 0) {
+            job.status = 'error'
+            job.error = 'No downloadable media found — post may be private or unsupported.'
+            analytics.recordEvent('error', { url, stage: 'photo', errorReason: job.error, ms: job.finishedAt - job.createdAt })
+          } else {
+            job.status = 'error'
+            const errLine = stderr.split('\n').filter(l => l.toLowerCase().includes('error')).pop()
+              || stderr.trim().split('\n').pop() || ''
+            job.error = sanitizePublicError(errLine.trim() || `Photo download failed (code ${code})`)
+            analytics.recordEvent('error', { url, stage: 'photo', errorReason: job.error, ms: job.finishedAt - job.createdAt })
+          }
+        }
+        ;(job.prep || Promise.resolve()).then(finish, finish)
+      })
+    }
+
+    const igShortcode = extractInstagramShortcode(url)
+    if (igShortcode) {
+      const ac = new AbortController()
+      job.abort = ac
+      job.timeoutTimer = setTimeout(() => ac.abort(), PHOTO_TIMEOUT_MS)
+      job.timeoutTimer.unref?.()
+
+      ;(async () => {
+        try {
+          const post = await fetchInstagramEmbedPost(url, 8000, ac.signal)
+          if (job.cancelled || ac.signal.aborted) {
+            releaseSlot()
+            return
+          }
+          if (!post || post.items.length === 0) {
+            if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
+            job.abort = undefined
+            spawnGalleryDl()
+            return
+          }
+
+          const items = post.items.slice(0, MAX_PHOTO_ITEMS)
+          if (post.author) job.author = post.author
+          job.site = 'instagram'
+          job.expected = items.length
+
+          const safeCode = (post.shortcode || igShortcode.shortcode).replace(/[^A-Za-z0-9_-]/g, '') || 'ig'
+          // Download in ordered batches of 3 so multi-slide carousels finish fast
+          // while preserving exact slide order 1..N.
+          const BATCH = 3
+          for (let start = 0; start < items.length; start += BATCH) {
+            if (job.cancelled || ac.signal.aborted) break
+            const slice = items.slice(start, start + BATCH)
+            const results = await Promise.all(
+              slice.map((item, offset) => {
+                const num = String(start + offset + 1).padStart(2, '0')
+                return downloadInstagramCdnItem(item, jobDir, `instagram_${safeCode}_${num}`, ac.signal)
+                  .catch(() => null)
+              }),
+            )
+            if (job.cancelled) break
+            for (const file of results) {
+              if (!file || job.files.length >= MAX_PHOTO_ITEMS) continue
+              job.files.push(file)
+              prepareFile(job, file)
+            }
+          }
+
+          job.abort = undefined
+          if (job.cancelled) {
+            releaseSlot()
+            return
+          }
+
+          if (job.files.length > 0) {
+            releaseSlot()
+            const finishFast = () => {
+              if (job.cancelled) return
+              job.finishedAt = Date.now()
+              job.status = 'done'
+              analytics.recordEvent('photo', {
+                url,
+                stage: 'photo',
+                detail: `${job.files.length} item(s) · ig-embed`,
+                ms: job.finishedAt - job.createdAt,
+              })
+              console.log(`[photos] job ${id} done via ig-embed — ${job.files.length} files`)
+            }
+            ;(job.prep || Promise.resolve()).then(finishFast, finishFast)
+            return
+          }
+
+          // Embed parsed metadata but CDN fetch failed — fall back cleanly to gallery-dl
+          if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
+          spawnGalleryDl()
+        } catch {
+          job.abort = undefined
+          if (job.cancelled) {
+            releaseSlot()
+            return
+          }
+          if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined }
+          spawnGalleryDl()
+        }
+      })()
+      return
+    }
+
+    spawnGalleryDl()
   }
 
   if (runningPhotos < MAX_CONCURRENT_PHOTOS) {
@@ -465,6 +658,10 @@ export function cancelPhotoJob(id: string) {
   job.cancelled = true
   const qIdx = photoQueue.findIndex(q => q.id === id)
   if (qIdx >= 0) photoQueue.splice(qIdx, 1)
+  if (job.abort) {
+    try { job.abort.abort() } catch {}
+    job.abort = undefined
+  }
   if (job.proc) {
     try { job.proc.kill('SIGKILL') } catch {}
     job.proc = undefined
