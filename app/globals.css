@@ -52,6 +52,15 @@ body {
   body {
     background: var(--shell-ground);
   }
+
+  /* iOS WebKit (Safari & Chrome on iPhone) auto-zooms the viewport whenever a
+     focused input/textarea/select has font-size < 16px. Keeping 16px on phones
+     stops input zoom cleanly while preserving pinch-to-zoom accessibility. */
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
 }
 
 /* Pixel-console vocabulary: every control label reads as a chunky cap. */
