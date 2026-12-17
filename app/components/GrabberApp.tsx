@@ -341,8 +341,7 @@ async function fetchMediaAttempt(
       if (!force && now - lastUi < 200) return
       lastUi = now
       const elapsedSec = Math.max(0.05, (now - t0) / 1000)
-      const denom = total > 0 ? total : Math.max(received, 1)
-      onProgress(received, denom, received / elapsedSec)
+      onProgress(received, total, received / elapsedSec)
     }
 
     while (true) {
@@ -390,7 +389,7 @@ async function fetchInPieces(
     }
     // Direct CDN was throttled (ISP IPv4 SNI shaper / dropped IPv6 SYN) or stalled:
     // switch seamlessly to zero-disk HMAC-authenticated /api/stream proxy.
-    onProgress(0, 1, 0)
+    onProgress(0, 0, 0)
     const proxyUrl = `/api/stream?url=${encodeURIComponent(url)}&token=${encodeURIComponent(streamToken)}&inline=1`
     return await fetchMediaAttempt(proxyUrl, signal, onProgress, false, true)
   }
@@ -1654,12 +1653,17 @@ export default function GrabberApp() {
     const xferStart = performance.now()
     try {
       blob = await fetchInPieces(directUrl, ac.signal, (received, total, bps) => {
+        const hasTotal = total > 0
         setDownloads(prev => prev.map(d => d.id !== id ? d : {
           ...d,
-          percent: (received / total) * 100,
-          speed: formatSpeed(bps),
-          eta: formatEta((total - received) / bps),
-          totalSize: `${(total / 1048576).toFixed(2)}MiB`,
+          percent: hasTotal ? Math.min(99, (received / total) * 100) : 0,
+          speed: bps > 0 ? formatSpeed(bps) : '',
+          eta: hasTotal && bps > 0 ? formatEta(Math.max(0, total - received) / bps) : '',
+          totalSize: hasTotal
+            ? `${(total / 1048576).toFixed(2)}MiB`
+            : received > 0
+              ? `${(received / 1048576).toFixed(2)}MiB`
+              : '',
         }))
       }, streamToken)
     } catch (err: any) {
@@ -2886,7 +2890,7 @@ export default function GrabberApp() {
               // What the banner draws — same priority order as the action area.
               const scan: { mode: ScanMode; pct: number; chip: string } =
                 dl.status === 'error' ? { mode: 'error', pct: 0, chip: 'Signal lost' }
-                : dl.status === 'downloading' ? { mode: 'download', pct: dlPct, chip: dlPct > 0 ? scanPct(dlPct) : 'Starting…' }
+                : dl.status === 'downloading' ? { mode: 'download', pct: dlPct, chip: dlPct > 0 ? scanPct(dlPct) : (dl.totalSize || 'Starting…') }
                 : active ? { mode: 'convert', pct: dl.percent, chip: scanChip(dl.status === 'subtitling' ? 'Subs' : 'Encode', dl.percent) }
                 : device ? {
                   mode: 'convert',
