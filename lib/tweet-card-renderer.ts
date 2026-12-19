@@ -76,6 +76,8 @@ const SVG_BOOKMARK_24 =
   'M4 4.5C4 3.12 5.119 2 6.5 2h11C18.881 2 20 3.12 20 4.5v18.44l-8-5.71-8 5.71V4.5zM6.5 4c-.276 0-.5.22-.5.5v14.56l6-4.29 6 4.29V4.5c0-.28-.224-.5-.5-.5h-11z'
 const SVG_SHARE_24 =
   'M12 2.59l5.7 5.7-1.41 1.42L13 6.41V16h-2V6.41l-3.3 3.3-1.41-1.42L12 2.59zM21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z'
+const SVG_GROK_24 =
+  'M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815'
 
 // Matches #hashtags (including CJK/Unicode tags like #恋とき) and @mentions.
 const HIGHLIGHT_TOKEN_RE = /(#[\p{L}\p{N}_]+|@[A-Za-z0-9_]{1,15})/gu
@@ -410,7 +412,7 @@ function drawVerifiedBadge(
   drawSvgPath(ctx, SVG_VERIFIED_22, 22, x, y, size, fill)
 }
 
-/** X's crisp Grok slashed-circle mark (used in "Translated from ..." & bottom bar). */
+/** Official Grok (xAI) 24x24 mark (used in "Translated from ..." & bottom bar). */
 function drawGrokIcon(
   ctx: OffscreenCanvasRenderingContext2D,
   x: number,
@@ -418,26 +420,17 @@ function drawGrokIcon(
   size: number,
   color: string,
 ) {
+  if (typeof Path2D === 'undefined') return
+  // SVG_GROK_24 spans full 0..24 bleed whereas X's other 24x24 engagement icons
+  // sit inside ~2..22; apply a 7% optical inset so visual weight matches 1:1.
+  const inset = size * 0.07
+  const drawSize = size * 0.86
   ctx.save()
-  ctx.translate(x, y)
-  const s = size / 24
+  ctx.translate(x + inset, y + inset)
+  const s = drawSize / 24
   ctx.scale(s, s)
-  ctx.strokeStyle = color
-  ctx.lineWidth = 2.05
-  ctx.lineCap = 'round'
-  ctx.lineJoin = 'round'
-
-  // Open ring with subtle upper-right gap where the diagonal slash exits
-  ctx.beginPath()
-  ctx.arc(12, 12, 7.6, -0.32 * Math.PI, 1.52 * Math.PI)
-  ctx.stroke()
-
-  // Diagonal slash cutting cleanly from bottom-left to top-right
-  ctx.beginPath()
-  ctx.moveTo(4.0, 20.0)
-  ctx.lineTo(20.0, 4.0)
-  ctx.stroke()
-
+  ctx.fillStyle = color
+  ctx.fill(new Path2D(SVG_GROK_24), 'evenodd')
   ctx.restore()
 }
 
