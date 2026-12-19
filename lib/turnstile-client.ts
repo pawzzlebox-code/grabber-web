@@ -198,7 +198,7 @@ export async function ensureTurnstileSession(): Promise<string | null> {
     gateResolver = resolve
   })
   releaseInlineGate = gateResolver
-  inlineGateTimer = setTimeout(settleInlineGate, 22_000)
+  inlineGateTimer = setTimeout(settleInlineGate, 65_000)
 
   const token = await provider()
   if (!token) {

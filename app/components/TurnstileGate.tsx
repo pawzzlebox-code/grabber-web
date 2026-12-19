@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   TURNSTILE_SITE_KEY,
   isSessionFresh,
@@ -24,17 +24,31 @@ const STALE_WIDGET_MS = 15_000
 const RESUME_RESET_MS = 60_000
 const SCRIPT_POLL_MS = 4_000
 const REQUEST_TIMEOUT_MS = 18_000
+const INTERACTIVE_TIMEOUT_MS = 60_000
+const STANDALONE_VISIBLE_FALLBACK_MS = 4_500
+
+function isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false
+  return (
+    Boolean((navigator as unknown as { standalone?: boolean }).standalone) ||
+    Boolean(window.matchMedia?.('(display-mode: standalone)').matches)
+  )
+}
 
 /**
  * Cloudflare Turnstile widget mounted once at app root.
  *
  * - Skips mounting/executing completely on page load when `isSessionFresh()` is
  *   true (eliminates redundant PoW + `/api/verify` spam on tab reloads).
- * - On a cold session (or lazy 403 recovery), renders `appearance: 'interaction-only'`
+ * - On a cold session (or lazy 403 recovery), starts in `interaction-only` mode
  *   so the token is ready to attach inline via `x-turnstile-token` on the first API call.
- * - Resilient to iOS standalone PWA suspension: cleanly removes & remounts stale
- *   or WebKit-evicted iframes, replaces failed `<script>` tags, and auto-retries
- *   once on transient Turnstile errors before surfacing a failure.
+ * - Resilient to iOS standalone PWA (`WebApp.app`) sandboxing:
+ *   - Cleanly removes & remounts stale/WebKit-evicted iframes and dead `<script>` tags.
+ *   - Automatically promotes to visible `appearance: 'always'` if the silent iframe
+ *     stalls (>4.5s in standalone PWA) or errors, preventing WebKit from throttling
+ *     0x0 cross-origin iframes and letting users complete interactive checks cleanly.
+ *   - Extends the wait timeout to 60s when Cloudflare triggers `before-interactive-callback`
+ *     and collapses the widget immediately once solved.
  */
 export default function TurnstileGate() {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -46,17 +60,26 @@ export default function TurnstileGate() {
   const mountingOnLoadRef = useRef(false)
   const errorRetriesRef = useRef(0)
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const standaloneFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const hiddenAtRef = useRef(0)
+  const forceVisibleRef = useRef(false)
+  const interactiveActiveRef = useRef(false)
+  const extendPendingTimeoutsRef = useRef<(() => void) | null>(null)
+  const [showPromptBanner, setShowPromptBanner] = useState(false)
 
   useEffect(() => {
     if (!TURNSTILE_SITE_KEY) return
 
     let disposed = false
 
-    const clearRetryTimer = () => {
+    const clearTimers = () => {
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current)
         retryTimerRef.current = null
+      }
+      if (standaloneFallbackTimerRef.current) {
+        clearTimeout(standaloneFallbackTimerRef.current)
+        standaloneFallbackTimerRef.current = null
       }
     }
 
@@ -66,7 +89,9 @@ export default function TurnstileGate() {
     }
 
     const destroyWidget = () => {
-      clearRetryTimer()
+      clearTimers()
+      interactiveActiveRef.current = false
+      if (!disposed) setShowPromptBanner(false)
       if (widgetIdRef.current && window.turnstile) {
         try {
           window.turnstile.remove(widgetIdRef.current)
@@ -83,26 +108,55 @@ export default function TurnstileGate() {
 
     const mountWidget = () => {
       if (disposed || !containerRef.current || !window.turnstile || widgetIdRef.current) return
+      const standalone = isStandalonePwa()
+      const useVisible = forceVisibleRef.current
       try {
         mountedAtRef.current = Date.now()
         needsResetRef.current = false
+        if (useVisible && !disposed) {
+          setShowPromptBanner(true)
+          extendPendingTimeoutsRef.current?.()
+        }
         widgetIdRef.current = window.turnstile.render(containerRef.current, {
           sitekey: TURNSTILE_SITE_KEY,
-          appearance: 'interaction-only',
+          appearance: useVisible ? 'always' : 'interaction-only',
           execution: 'render',
+          retry: 'auto',
           theme: 'dark',
           callback: (token: string) => {
+            clearTimers()
             errorRetriesRef.current = 0
+            forceVisibleRef.current = false
+            interactiveActiveRef.current = false
+            if (!disposed) setShowPromptBanner(false)
             if (pendingRef.current.length > 0) {
-              // Hand directly to waiting caller(s); mark consumed so next request remounts.
+              // Hand directly to waiting caller(s); tear down visible widget cleanly
+              // so it never lingers at the top once the 25-min session cookie is minted.
               latestTokenRef.current = null
               needsResetRef.current = true
               resolveAll(token)
+              if (useVisible) {
+                setTimeout(() => {
+                  if (!disposed && pendingRef.current.length === 0) destroyWidget()
+                }, 150)
+              }
             } else {
               // Stash fresh pre-solved cold token for the user's first API call.
               latestTokenRef.current = token
               needsResetRef.current = false
             }
+          },
+          'before-interactive-callback': () => {
+            interactiveActiveRef.current = true
+            if (standaloneFallbackTimerRef.current) {
+              clearTimeout(standaloneFallbackTimerRef.current)
+              standaloneFallbackTimerRef.current = null
+            }
+            if (!disposed) setShowPromptBanner(true)
+            extendPendingTimeoutsRef.current?.()
+          },
+          'after-interactive-callback': () => {
+            interactiveActiveRef.current = false
           },
           'error-callback': (code?: unknown) => {
             if (typeof console !== 'undefined') {
@@ -110,10 +164,12 @@ export default function TurnstileGate() {
             }
             latestTokenRef.current = null
             needsResetRef.current = true
-            // Auto-retry once with a clean remount if callers are actively waiting
-            // (recovers from transient iOS PWA wake / Cloudflare 110600/300010 glitches).
+            // Auto-retry once with a clean visible remount if callers are actively
+            // waiting (recovers from iOS standalone PWA 0x0 iframe throttling and
+            // transient Cloudflare 110600/300010/600010 glitches).
             if (!disposed && pendingRef.current.length > 0 && errorRetriesRef.current < 1) {
               errorRetriesRef.current += 1
+              forceVisibleRef.current = true
               destroyWidget()
               retryTimerRef.current = setTimeout(() => {
                 retryTimerRef.current = null
@@ -124,6 +180,8 @@ export default function TurnstileGate() {
               return
             }
             errorRetriesRef.current = 0
+            forceVisibleRef.current = false
+            if (!disposed) setShowPromptBanner(false)
             resolveAll(null)
           },
           'expired-callback': () => {
@@ -133,9 +191,38 @@ export default function TurnstileGate() {
           'timeout-callback': () => {
             latestTokenRef.current = null
             needsResetRef.current = true
+            if (!disposed && pendingRef.current.length > 0 && !forceVisibleRef.current) {
+              forceVisibleRef.current = true
+              destroyWidget()
+              ensureScriptAndMount()
+              return
+            }
+            forceVisibleRef.current = false
+            if (!disposed) setShowPromptBanner(false)
             resolveAll(null)
           },
         })
+
+        // In iOS standalone Home Screen PWAs, WebKit frequently throttles 0x0
+        // cross-origin iframes (interaction-only) when Apple PAT is unavailable.
+        // If the invisible widget hasn't solved within 4.5s while a user is waiting,
+        // promote cleanly to a visible widget so WebKit executes it at full speed.
+        if (standalone && !useVisible && pendingRef.current.length > 0) {
+          standaloneFallbackTimerRef.current = setTimeout(() => {
+            standaloneFallbackTimerRef.current = null
+            if (
+              !disposed &&
+              pendingRef.current.length > 0 &&
+              !latestTokenRef.current &&
+              !interactiveActiveRef.current &&
+              !forceVisibleRef.current
+            ) {
+              forceVisibleRef.current = true
+              destroyWidget()
+              ensureScriptAndMount()
+            }
+          }, STANDALONE_VISIBLE_FALLBACK_MS)
+        }
       } catch (err) {
         if (typeof console !== 'undefined') {
           console.warn('[turnstile] render failed:', err)
@@ -238,17 +325,31 @@ export default function TurnstileGate() {
       }
 
       errorRetriesRef.current = 0
+      const standalone = isStandalonePwa()
 
       return new Promise<string | null>((resolve) => {
-        const timeout = setTimeout(() => {
+        const handleTimeout = () => {
           const idx = pendingRef.current.indexOf(onToken)
           if (idx !== -1) pendingRef.current.splice(idx, 1)
           needsResetRef.current = true
           resolve(null)
-        }, REQUEST_TIMEOUT_MS)
+          forceVisibleRef.current = false
+          if (!disposed) setShowPromptBanner(false)
+        }
+
+        let timeout = setTimeout(handleTimeout, REQUEST_TIMEOUT_MS)
+
+        const extendTimeout = () => {
+          clearTimeout(timeout)
+          timeout = setTimeout(handleTimeout, INTERACTIVE_TIMEOUT_MS)
+        }
+        extendPendingTimeoutsRef.current = extendTimeout
 
         const onToken = (tok: string | null) => {
           clearTimeout(timeout)
+          if (extendPendingTimeoutsRef.current === extendTimeout) {
+            extendPendingTimeoutsRef.current = null
+          }
           resolve(tok)
         }
 
@@ -261,6 +362,23 @@ export default function TurnstileGate() {
           // Clean remove + re-render instead of turnstile.reset(): guarantees recovery
           // when iOS WebKit suspends/evicts the Turnstile iframe in a backgrounded PWA.
           remountWidget()
+        } else if (standalone && !forceVisibleRef.current && !standaloneFallbackTimerRef.current) {
+          // Widget was pre-mounted on load/resume before the tap — if it still
+          // hasn't solved shortly after the tap in standalone PWA, promote visibly.
+          standaloneFallbackTimerRef.current = setTimeout(() => {
+            standaloneFallbackTimerRef.current = null
+            if (
+              !disposed &&
+              pendingRef.current.length > 0 &&
+              !latestTokenRef.current &&
+              !interactiveActiveRef.current &&
+              !forceVisibleRef.current
+            ) {
+              forceVisibleRef.current = true
+              destroyWidget()
+              ensureScriptAndMount()
+            }
+          }, STANDALONE_VISIBLE_FALLBACK_MS)
         }
       })
     })
@@ -276,6 +394,7 @@ export default function TurnstileGate() {
       const hiddenFor = hiddenAtRef.current > 0 ? Date.now() - hiddenAtRef.current : 0
       hiddenAtRef.current = 0
       if (hiddenFor >= RESUME_RESET_MS && pendingRef.current.length === 0) {
+        forceVisibleRef.current = false
         destroyWidget()
         if (!isSessionFresh()) {
           ensureScriptAndMount()
@@ -286,6 +405,7 @@ export default function TurnstileGate() {
     const onPageShow = (e: PageTransitionEvent) => {
       if (disposed || !e.persisted) return
       if (pendingRef.current.length === 0) {
+        forceVisibleRef.current = false
         destroyWidget()
         if (!isSessionFresh()) {
           ensureScriptAndMount()
@@ -313,5 +433,14 @@ export default function TurnstileGate() {
   }, [])
 
   if (!TURNSTILE_SITE_KEY) return null
-  return <div ref={containerRef} className="flex justify-center empty:hidden" />
+  return (
+    <div className={showPromptBanner ? 'w-full px-3 pt-3' : undefined}>
+      {showPromptBanner && (
+        <p className="text-center text-[10px] font-bold uppercase tracking-[0.14em] text-[#dfe5f0] mb-1.5">
+          Quick verification check
+        </p>
+      )}
+      <div ref={containerRef} className="flex justify-center empty:hidden" />
+    </div>
+  )
 }
